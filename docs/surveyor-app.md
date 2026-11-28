@@ -1,6 +1,8 @@
 # The go-steer-surveyor GitHub App: setup for shadow mode
 
-Status: written 2026-11-29; the App does not exist yet.
+Status: App created 2026-11-29: App ID `5971919`, installation `186972843`
+(go-steer, core-agent). Its permissions match step 1, and both secrets are
+in Secret Manager. Cloud setup (step 5) and the webhook (step 6) are next.
 
 This is the runbook for the App surveyor reviews pull requests as, and
 the Google Cloud pieces its service runs on. It follows
@@ -37,11 +39,8 @@ Apps → New GitHub App.
 
 **Organization and account permissions:** none.
 
-**Subscribe to events:**
-- **Pull request:** opened, synchronize, reopened, ready for review.
-- **Check run:** "re-run" on the `surveyor` check.
-
-`issue_comment` (for `@surveyor` commands) is left out until commands exist.
+**Events:** GitHub won't let you choose events while the webhook is
+inactive, so they are chosen in step 6.
 
 ## 2. Install it (maintainer)
 
@@ -137,8 +136,15 @@ On the App's settings page:
 
    Paste it straight into the field, and clear your terminal history if
    your shell keeps it.
-3. Check **Active** and save. GitHub sends a ping; the App's "Advanced"
-   tab shows whether the service answered it.
+3. Check **Active**, then under **Subscribe to events** check:
+   - **Pull request:** delivers opened, synchronize, reopened and ready for
+     review.
+   - **Check run:** for "re-run" on the `surveyor` check.
+
+   `issue_comment` (for `@surveyor` commands) is left out until commands
+   exist.
+4. Save. GitHub sends a ping; the App's "Advanced" tab shows whether the
+   service answered it.
 
 ## Shadow-mode behaviour
 
