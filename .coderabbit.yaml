@@ -1,0 +1,22 @@
+# CodeRabbit reviews surveyor PRs as an advisory reviewer. It may comment;
+# it must never commit. Its "Fix comments", "Fix failing CI" and unit-test
+# features, and its merge-conflict resolver and simplifier, push bot-authored
+# commits to the PR branch, which go-steer's
+# no-agent-attribution rule forbids (one reached main via #11), so all of them
+# are off. Schema: https://coderabbit.ai/integrations/schema.v2.json
+language: en-US
+reviews:
+  request_changes_workflow: false
+  auto_approvals:
+    enabled: false
+  finishing_touches:
+    autofix:
+      enabled: false
+    resolve_merge_conflict:
+      enabled: false
+    simplify:
+      enabled: false
+    fix_ci:
+      enabled: false
+    unit_tests:
+      enabled: false
