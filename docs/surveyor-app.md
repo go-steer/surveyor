@@ -160,6 +160,10 @@ On the App's settings page:
    - **Pull request:** delivers opened, synchronize, reopened and ready for
      review.
    - **Check run:** for "re-run" on the `surveyor` check.
+   - **Pull request review, Pull request review comment, Pull request
+     review thread:** recorded (not acted on) so shadow mode can measure
+     which comments, surveyor's and CodeRabbit's, were replied to,
+     resolved or fixed.
 
    `issue_comment` (for `@surveyor` commands) is left out until commands
    exist.
