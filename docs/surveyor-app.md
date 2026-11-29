@@ -227,3 +227,44 @@ On the App's settings page:
   (installation tokens expire one hour after issuance).
 - Every secret read appears in Cloud Audit Logs, once Data Access logs are
   enabled for Secret Manager.
+
+## Replacing a key or the webhook secret
+
+Step 3's `gcloud secrets create` only works the first time. Once the secrets
+exist, rotate them by adding a version. The service reads both secrets at
+startup, so restart it after adding one, and only then retire the old
+version or key.
+
+**A new App private key** (after a leak, or routine rotation):
+
+1. Generate a new private key on the App's settings page.
+2. Store it as a new version, then delete the local file:
+
+   ```sh
+   gcloud secrets versions add surveyor-app-key --project go-steer-drydock \
+     --data-file=<path to the new .pem> && rm <path to the new .pem>
+   ```
+
+3. Restart the service so it reads the new version, and confirm it starts:
+
+   ```sh
+   kubectl -n surveyor rollout restart deploy/surveyor
+   kubectl -n surveyor rollout status deploy/surveyor
+   ```
+
+4. Delete the old key in the App's settings, and disable the old secret
+   version: `gcloud secrets versions disable <old version> --secret
+   surveyor-app-key --project go-steer-drydock`.
+5. If access was suspended while the key was replaced (see Revoking),
+   restore it now.
+
+**A new webhook secret:** add a version from a fresh random value, restart
+the service, then paste the new value into the App's webhook settings
+(step 6). Deliveries between the restart and the paste fail signature
+checks; redeliver them from the App's Advanced tab.
+
+```sh
+openssl rand -hex 32 | tr -d '\n' | gcloud secrets versions add surveyor-webhook-secret \
+  --project go-steer-drydock --data-file=-
+kubectl -n surveyor rollout restart deploy/surveyor
+```
