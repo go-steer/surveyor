@@ -50,26 +50,41 @@ reaches them: `shipmind`, then `k8s-lookout`.
 
 ## 3. Store the private key and webhook secret (maintainer)
 
+Enable the Secret Manager API before creating either secret:
+
+```sh
+gcloud services enable secretmanager.googleapis.com --project go-steer-drydock
+```
+
 On the App's settings page, choose **Generate a private key**. This
 downloads a `.pem` file. Upload it to Secret Manager in `go-steer-drydock`,
-then delete the local copy:
+then delete the local copy only after the upload succeeds:
 
 ```sh
+key_file="$HOME/Downloads/surveyor-app.pem" # Replace with the downloaded path.
 gcloud secrets create surveyor-app-key --project go-steer-drydock \
-  --replication-policy=automatic --data-file=<path to the downloaded .pem>
-rm <path to the downloaded .pem>
+  --replication-policy=automatic --data-file="$key_file" &&
+  rm -- "$key_file"
 ```
 
-Create the webhook secret as a random value straight in Secret Manager, so
-it is never typed or saved:
+Generate 32 random bytes as 64 hex characters. Command substitution strips
+the trailing newline, and `printf` sends the value to Secret Manager without
+adding it back:
 
 ```sh
-openssl rand -hex 32 | gcloud secrets create surveyor-webhook-secret \
-  --project go-steer-drydock --replication-policy=automatic --data-file=-
+(
+  webhook_secret=$(openssl rand -hex 32) &&
+    printf '%s' "$webhook_secret" | gcloud secrets create surveyor-webhook-secret \
+      --project go-steer-drydock --replication-policy=automatic --data-file=-
+)
 ```
 
-Only the service's own identity (step 5) gets read access to these two
-secrets: no person, laptop or agent.
+Only the service's runtime identity (step 5) gets standing read access to
+these two secrets. For step 6, have an authorized IAM administrator grant the
+maintainer's Google identity `roles/secretmanager.secretAccessor` on
+`surveyor-webhook-secret` only. The administrator must remove that grant as
+soon as the maintainer sets the GitHub webhook secret or stops the attempt.
+The maintainer needs no read grant on `surveyor-app-key`.
 
 ## 4. Send the IDs (maintainer)
 
@@ -79,6 +94,10 @@ Send surveyor's operator these two values. Neither is secret.
 - **Installation ID:** the number at the end of the URL on Organization
   settings → GitHub Apps → go-steer-surveyor → Configure, for example
   `…/settings/installations/12345678`.
+
+**Prerequisite for step 5:** Wait until the `surveyor serve` service and its
+`deploy/` manifests are available. Step 5 cannot be completed without them;
+do not start provisioning cloud resources until both are available.
 
 ## 5. Cloud setup (run once the maintainer approves)
 
@@ -127,15 +146,16 @@ with the service, and expose it on an HTTPS URL for the webhook.
 
 On the App's settings page:
 1. **Webhook URL:** the URL surveyor's operator sends after the deploy.
-2. **Webhook secret:** the value stored in step 3. You need it once here:
+2. **Webhook secret:** use the temporary read grant described in step 3
+   to retrieve the value once:
 
    ```sh
    gcloud secrets versions access latest --secret surveyor-webhook-secret \
      --project go-steer-drydock
    ```
 
-   Paste it straight into the field, and clear your terminal history if
-   your shell keeps it.
+   Paste it directly into the field. After saving, have the IAM administrator
+   remove the temporary grant. Have them remove it if you abandon setup, too.
 3. Check **Active**, then under **Subscribe to events** check:
    - **Pull request:** delivers opened, synchronize, reopened and ready for
      review.
@@ -165,8 +185,16 @@ On the App's settings page:
 
 ## Revoking
 
-- Uninstall the App from a repo to stop surveyor there.
-- Remove the runtime identity's bindings, or disable the secret versions,
-  to stop it everywhere.
+- Remove a repository from the App installation to stop surveyor there.
+- Remove the runtime identity's bindings or disable the Secret Manager
+  versions to block future reads through those paths. A copied GitHub App
+  private key remains valid until revoked in GitHub.
+- If the key may have leaked, [suspend](https://docs.github.com/en/apps/maintaining-github-apps/suspending-a-github-app-installation)
+  or uninstall each affected installation, then
+  [delete the compromised key](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/managing-private-keys-for-github-apps#deleting-private-keys)
+  in the App settings. GitHub requires a replacement key before deleting the
+  only key. [Revoke any issued installation tokens you still hold](https://docs.github.com/en/rest/apps/installations#revoke-an-installation-access-token).
+  Keep access blocked until any tokens you cannot revoke have expired
+  (installation tokens expire one hour after issuance).
 - Every secret read appears in Cloud Audit Logs, once Data Access logs are
   enabled for Secret Manager.
