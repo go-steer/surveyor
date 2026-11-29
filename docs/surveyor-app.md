@@ -44,8 +44,9 @@ Apps → New GitHub App.
 
 **Organization and account permissions:** none.
 
-**Events:** GitHub won't let you choose events while the webhook is
-inactive, so they are chosen in step 6.
+**Events:** these can be chosen now or in step 6; the list is in step 6.
+**Pull request** is the one that starts reviews, so make sure it is
+ticked.
 
 ## 2. Install it (maintainer)
 
