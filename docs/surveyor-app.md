@@ -1,20 +1,25 @@
 # The go-steer-surveyor GitHub App: setup for shadow mode
 
-Status: App created 2026-11-29: App ID `5971919`, installation `186972843`
-(go-steer, core-agent). Its permissions match step 1, and both secrets are
-in Secret Manager. Cloud setup (step 5) and the webhook (step 6) are next.
+Status: steps 1 to 5 are done. The App exists: App ID `5971919`, installation
+`186972843` (go-steer, core-agent only). Its permissions match step 1, both
+secrets are in Secret Manager, and the service runs on GKE behind
+`https://136-82-238-248.sslip.io/webhook`. The one remaining step is step 6:
+the maintainer turns on the webhook.
 
 This is the runbook for the App surveyor reviews pull requests as, and
 the Google Cloud pieces its service runs on. It follows
 [DESIGN.md](./DESIGN.md) §3 (architecture), §6.4 (permissions) and §9
 (rollout). The first stage is **shadow mode on core-agent**:
-- surveyor reviews every PR;
+- surveyor reviews every non-draft PR (for now, only the maintainer's; see
+  [Shadow-mode behaviour](#shadow-mode-behaviour));
 - it posts its findings as a comment-only review;
 - its `surveyor` check always ends neutral, so it never blocks, approves
   or requests changes.
 
 Steps 1 to 4 and 6 are the maintainer's; step 5 is surveyor's own setup,
-run once the maintainer approves it.
+done once the maintainer approved it. Steps 1 to 5 stay here as the record
+of how things were set up, and as the steps to repeat if they ever have to
+be redone.
 
 ## 1. Create the App (maintainer, about 10 minutes)
 
@@ -90,20 +95,22 @@ The maintainer needs no read grant on `surveyor-app-key`.
 
 Send surveyor's operator these two values. Neither is secret.
 
-- **App ID:** shown on the App's settings page under "About".
+- **App ID:** shown on the App's settings page under "About". For
+  go-steer-surveyor it is `5971919`.
 - **Installation ID:** the number at the end of the URL on Organization
   settings → GitHub Apps → go-steer-surveyor → Configure, for example
-  `…/settings/installations/12345678`.
+  `…/settings/installations/12345678`. For the go-steer installation it is
+  `186972843`.
 
-**Prerequisite for step 5:** Wait until the `surveyor serve` service and its
-`deploy/` manifests are available. Step 5 cannot be completed without them;
-do not start provisioning cloud resources until both are available.
-
-## 5. Cloud setup (run once the maintainer approves)
+## 5. Cloud setup (done)
 
 Everything lives in `go-steer-drydock`. The cluster is GKE Autopilot, so
 it is billed per running pod: a few dollars a day with one small pod
 waiting for webhooks, plus Vertex AI usage per review.
+
+The service code (`internal/service`, `cmd/surveyor/serve.go`) and its
+manifests (`deploy/`) are on branch `feat/prompt-experiments`, not yet on
+`main`. These are the commands that were run:
 
 ```sh
 P=go-steer-drydock R=us-central1
@@ -139,13 +146,21 @@ gcloud iam service-accounts add-iam-policy-binding $SA --project $P \
   --member "serviceAccount:$P.svc.id.goog[surveyor/surveyor]"
 ```
 
-Then deploy `surveyor serve` with the manifests in `deploy/`, which come
-with the service, and expose it on an HTTPS URL for the webhook.
+Then `surveyor serve` was deployed with `deploy/surveyor.yaml`, following
+`deploy/README.md`:
+- **Image:** Cloud Build returned `PERMISSION_DENIED`
+  (`serviceusage.services.use`) for the maintainer's account, so images are
+  built locally with `docker build` and pushed to the `surveyor`
+  Artifact Registry repo using a throwaway `DOCKER_CONFIG`.
+- **HTTPS:** the Ingress uses the static global IP `surveyor-ip`
+  (`136.82.238.248`) and a Google-managed certificate for
+  `136-82-238-248.sslip.io`, the IP's sslip.io name.
+- **Webhook URL:** `https://136-82-238-248.sslip.io/webhook`.
 
 ## 6. Turn on the webhook (maintainer, after step 5)
 
 On the App's settings page:
-1. **Webhook URL:** the URL surveyor's operator sends after the deploy.
+1. **Webhook URL:** `https://136-82-238-248.sslip.io/webhook`.
 2. **Webhook secret:** use the temporary read grant described in step 3
    to retrieve the value once:
 
@@ -157,16 +172,23 @@ On the App's settings page:
    Paste it directly into the field. After saving, have the IAM administrator
    remove the temporary grant. Have them remove it if you abandon setup, too.
 3. Check **Active**, then under **Subscribe to events** check:
-   - **Pull request:** delivers opened, synchronize, reopened and ready for
-     review.
-   - **Check run:** for "re-run" on the `surveyor` check.
+   - **Pull request:** surveyor reviews on opened, synchronize, reopened
+     and ready for review; it skips drafts.
+   - **Check run:** for "re-run" (`rerequested`) on the `surveyor` check.
    - **Pull request review, Pull request review comment, Pull request
-     review thread:** recorded (not acted on) so shadow mode can measure
-     which comments, surveyor's and CodeRabbit's, were replied to,
-     resolved or fixed.
+     review thread:** recorded to the results bucket, never acted on, so
+     shadow mode can measure which inline comments, surveyor's and
+     CodeRabbit's, got a reply in their review thread, were resolved, or
+     were fixed.
+
+   As of 2026-11-29 the App is subscribed to Check run and the three review
+   events, but not yet to **Pull request**; without it surveyor never
+   starts a review.
 
    `issue_comment` (for `@surveyor` commands) is left out until commands
-   exist.
+   exist. So replies posted in the PR conversation, for example to
+   findings summarised in a review body, are not recorded; only replies in
+   review threads are.
 4. Save. GitHub sends a ping; the App's "Advanced" tab shows whether the
    service answered it.
 
@@ -174,7 +196,12 @@ On the App's settings page:
 
 - Every non-draft PR in an installed repo gets one review per pushed head.
   A newer push cancels a review still running for an older one.
-- **The review is a comment-only PR review:**
+- **For now, only the maintainer's PRs:** `SURVEYOR_AUTHORS` in
+  `deploy/surveyor.yaml` is `mastersingh24`, so PRs by anyone else are
+  skipped. Setting it to an empty value and re-applying widens shadow mode
+  to everyone, once the comments have earned trust.
+- **The review is a comment-only PR review** (`COMMENT`, never `APPROVE` or
+  `REQUEST_CHANGES`):
   - blocking findings inline;
   - pre-existing findings and nits summarised in the review body;
   - the computed outcome stated, but not acted on.
@@ -183,9 +210,6 @@ On the App's settings page:
 - **Results history:** each review's full result goes to the results
   bucket. After two to three weeks it's compared with what happened to
   each PR, and with CodeRabbit's advisory comments on the same PRs.
-- **To start more quietly:** the service can be limited to PRs from
-  chosen authors (for example, only the maintainer's) until the comments
-  have earned trust.
 
 ## Revoking
 
