@@ -37,6 +37,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	adkmodel "google.golang.org/adk/v2/model"
 
@@ -46,15 +47,19 @@ import (
 )
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	// Kubernetes stops a pod with SIGTERM.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
 	stop()
 	os.Exit(code)
 }
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "serve" {
+		return serve(ctx, args[1:], stderr)
+	}
 	if len(args) == 0 || args[0] != "review" {
-		_, _ = fmt.Fprintln(stderr, "usage: surveyor review --repo owner/name --pr N [flags]")
+		_, _ = fmt.Fprintln(stderr, "usage: surveyor review --repo owner/name --pr N [flags]\n       surveyor serve [flags]")
 		return 2
 	}
 	fs := flag.NewFlagSet("review", flag.ContinueOnError)
@@ -63,10 +68,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	pr := fs.Int("pr", 0, "pull request number")
 	model := fs.String("model", "claude-sonnet-5-5", "finder model (claude-* or gemini-*)")
 	verifyModel := fs.String("verify-model", "", "verifier model (default: --model)")
+	head := fs.String("head", "", "review the pull request as of this earlier head commit (SHA, full or abbreviated)")
 	alsoModels := fs.String("also-model", "", "comma-separated models for further finder passes alongside --model")
 	level := fs.String("level", "high", "finder thinking level (minimal..max)")
 	verifyLevel := fs.String("verify-level", "medium", "verifier thinking level")
-	finderStyle := fs.String("finder-style", review.FinderStrict, "finder prompt: strict (report only traced failures) or broad (report every suspected defect; the verifiers filter)")
+	finderStyle := fs.String("finder-style", review.FinderLenses, "finder prompt: strict (report only traced failures), broad (report every suspected defect; the verifiers filter), omissions (broad plus a completeness check) or lenses (three broad passes, each on one area)")
 	finderSteps := fs.Int("finder-steps", 60, "finder model-call cap")
 	verifySteps := fs.Int("verify-steps", 25, "verifier model-call cap")
 	project := fs.String("project", envOr("ANTHROPIC_VERTEX_PROJECT_ID", "go-steer-drydock"), "GCP project for Vertex AI")
@@ -86,7 +92,15 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 
 	src := &source.Client{Token: githubToken(ctx)}
-	p, err := src.FetchPR(ctx, *repo, *pr)
+	var (
+		p   review.PullRequest
+		err error
+	)
+	if *head != "" {
+		p, err = src.FetchPRAt(ctx, *repo, *pr, *head)
+	} else {
+		p, err = src.FetchPR(ctx, *repo, *pr)
+	}
 	if err != nil {
 		return fail(stderr, err)
 	}
@@ -158,7 +172,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if *asJSON {
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
-		if err := enc.Encode(res); err != nil {
+		out := struct {
+			*review.Result
+			Outcome review.Outcome `json:"outcome"`
+		}{res, res.Outcome()}
+		if err := enc.Encode(out); err != nil {
 			return fail(stderr, err)
 		}
 		return 0
@@ -172,12 +190,33 @@ func printMarkdown(w io.Writer, p review.PullRequest, res *review.Result) {
 	if res.Summary != "" {
 		_, _ = fmt.Fprintf(w, "%s\n\n", res.Summary)
 	}
+	_, _ = fmt.Fprintf(w, "**Outcome: %s**\n\n", res.Outcome())
 	if len(res.Findings) == 0 {
 		_, _ = fmt.Fprintln(w, "No findings.")
 	}
-	for i, f := range res.Findings {
-		_, _ = fmt.Fprintf(w, "## %d. [%s, %s] %s:%d\n\n**%s**\n\n- Failure: %s\n- Verifier: %s\n\n",
-			i+1, f.Severity, f.Verdict, f.File, f.Line, f.Summary, f.FailureScenario, f.Reasoning)
+	// Blocking and pre-existing findings in full; nits on one line each, so
+	// a thorough review's many minor notes do not bury what matters.
+	n := 0
+	for _, sec := range []struct {
+		title    string
+		findings []review.Finding
+	}{{"Blocking", res.Blocking()}, {"Pre-existing", res.PreExisting()}} {
+		if len(sec.findings) == 0 {
+			continue
+		}
+		_, _ = fmt.Fprintf(w, "## %s\n\n", sec.title)
+		for _, f := range sec.findings {
+			n++
+			_, _ = fmt.Fprintf(w, "### %d. [%s] %s:%d\n\n**%s**\n\n- Failure: %s\n- Verifier: %s\n\n",
+				n, f.Verdict, f.File, f.Line, f.Summary, f.FailureScenario, f.Reasoning)
+		}
+	}
+	if nits := res.Nits(); len(nits) > 0 {
+		_, _ = fmt.Fprintf(w, "## Nits (%d)\n\n", len(nits))
+		for _, f := range nits {
+			_, _ = fmt.Fprintf(w, "- `%s:%d` %s\n", f.File, f.Line, f.Summary)
+		}
+		_, _ = fmt.Fprintln(w)
 	}
 	u := res.Usage
 	cost := fmt.Sprintf("$%.2f", u.CostUSD)
@@ -189,11 +228,17 @@ func printMarkdown(w io.Writer, p review.PullRequest, res *review.Result) {
 		if c.DiffTruncated {
 			_, _ = fmt.Fprintf(w, "- The diff (%d bytes) was over the prompt cap; the finder got the file list.\n", c.DiffBytes)
 		}
+		if c.FinderCut {
+			_, _ = fmt.Fprintln(w, "- A finder pass was cut short: its reads would have overflowed the context window.")
+		}
 		if c.FinderHitCap {
 			_, _ = fmt.Fprintf(w, "- The finder reached its %d-call cap.\n", c.FinderMaxSteps)
 		}
 		if c.VerifiersHitCap > 0 {
 			_, _ = fmt.Fprintf(w, "- %d verifiers reached their call cap.\n", c.VerifiersHitCap)
+		}
+		if c.VerifiersCut > 0 {
+			_, _ = fmt.Fprintf(w, "- %d verifiers were cut short for context before a verdict.\n", c.VerifiersCut)
 		}
 		_, _ = fmt.Fprintln(w)
 	}

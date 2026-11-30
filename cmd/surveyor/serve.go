@@ -1,0 +1,151 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/go-steer/surveyor/internal/ghapp"
+	"github.com/go-steer/surveyor/internal/gsecret"
+	"github.com/go-steer/surveyor/internal/review"
+	"github.com/go-steer/surveyor/internal/service"
+	"github.com/go-steer/surveyor/internal/vertex"
+)
+
+// serve runs the webhook service for the go-steer-surveyor App in shadow
+// mode (docs/surveyor-app.md). Every setting has a SURVEYOR_* environment
+// default so the Kubernetes manifest needs no arguments.
+func serve(ctx context.Context, args []string, stderr io.Writer) int {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	addr := fs.String("addr", ":"+envOr("PORT", "8080"), "listen address")
+	appID := fs.String("app-id", os.Getenv("SURVEYOR_APP_ID"), "GitHub App ID")
+	keySecret := fs.String("key-secret", os.Getenv("SURVEYOR_APP_KEY_SECRET"), "Secret Manager name of the App's private key")
+	hookSecret := fs.String("webhook-secret", os.Getenv("SURVEYOR_WEBHOOK_SECRET"), "Secret Manager name of the webhook secret")
+	bucket := fs.String("results-bucket", os.Getenv("SURVEYOR_RESULTS_BUCKET"), "GCS bucket for review records (empty: none)")
+	project := fs.String("project", envOr("SURVEYOR_PROJECT", "go-steer-drydock"), "GCP project for Vertex AI")
+	region := fs.String("region", envOr("SURVEYOR_REGION", "global"), "Vertex AI region")
+	model := fs.String("model", envOr("SURVEYOR_MODEL", "claude-sonnet-5-5"), "finder model")
+	verifyModel := fs.String("verify-model", envOr("SURVEYOR_VERIFY_MODEL", ""), "verifier model (default: --model)")
+	style := fs.String("finder-style", envOr("SURVEYOR_FINDER_STYLE", review.FinderLenses), "finder style")
+	authors := fs.String("authors", os.Getenv("SURVEYOR_AUTHORS"), "comma-separated logins to review (empty: everyone)")
+	workers := fs.Int("workers", envInt("SURVEYOR_WORKERS", 2), "reviews at once")
+	modCache := fs.String("modcache", envOr("SURVEYOR_MODCACHE", ""), "writable Go module cache for dependency source (empty: none)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	log := slog.New(slog.NewJSONHandler(stderr, nil))
+	if *appID == "" || *keySecret == "" || *hookSecret == "" {
+		_, _ = fmt.Fprintln(stderr, "surveyor serve: --app-id, --key-secret and --webhook-secret are required")
+		return 2
+	}
+	secrets := &gsecret.Client{}
+	pemBytes, err := secrets.Access(ctx, *keySecret)
+	if err != nil {
+		return fail(stderr, err)
+	}
+	key, err := ghapp.ParsePrivateKey(pemBytes)
+	if err != nil {
+		return fail(stderr, err)
+	}
+	hook, err := secrets.Access(ctx, *hookSecret)
+	if err != nil {
+		return fail(stderr, err)
+	}
+	models, err := vertex.Open(*project, *region)
+	if err != nil {
+		return fail(stderr, err)
+	}
+	finder, err := models.Model(ctx, *model)
+	if err != nil {
+		return fail(stderr, err)
+	}
+	verifier := finder
+	if *verifyModel != "" && *verifyModel != *model {
+		if verifier, err = models.Model(ctx, *verifyModel); err != nil {
+			return fail(stderr, err)
+		}
+	}
+	allowed := map[string]bool{}
+	for _, a := range strings.Split(*authors, ",") {
+		if a = strings.ToLower(strings.TrimSpace(a)); a != "" {
+			allowed[a] = true
+		}
+	}
+	rv := &service.Reviewer{
+		App:    &ghapp.Client{AppID: *appID, Key: key},
+		Finder: finder, Verifier: verifier,
+		Options: review.Options{FinderLevel: "high", VerifierLevel: "medium", FinderStyle: *style,
+			Pricing: models.Pricing, Backends: models.Backends()},
+		ModCache: *modCache,
+		Store:    service.NewStore(*bucket),
+		Authors:  allowed,
+		Log:      log,
+	}
+	srv := &service.Server{WebhookSecret: []byte(strings.TrimSpace(string(hook))), Run: rv.Run, Record: rv.Store.PutActivity,
+		Workers: *workers, Log: log}
+	hs := &http.Server{Addr: *addr, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout: time.Minute, WriteTimeout: time.Minute, IdleTimeout: 2 * time.Minute,
+		BaseContext: func(net.Listener) context.Context { return ctx }}
+	log.Info("surveyor serve listening", "addr", *addr, "app_id", *appID, "mode", "shadow", "model", *model, "style", *style, "authors", *authors)
+	served := make(chan error, 1)
+	go func() { served <- hs.ListenAndServe() }()
+	// The reconciler queues reviews for heads a missed webhook or a restart
+	// left without a surveyor check; it stops with ctx.
+	go (&service.Reconciler{Reviewer: rv, Server: srv, Log: log}).Run(ctx)
+	select {
+	case err := <-served:
+		return fail(stderr, err)
+	case <-ctx.Done():
+	}
+	// Within the pod's 60s termination grace: stop taking deliveries,
+	// then cancel running reviews (each marks its check interrupted, so
+	// it can be re-run) and wait for them and for activity uploads.
+	shut, cancel := context.WithTimeout(context.Background(), shutdownBudget)
+	defer cancel()
+	log.Info("surveyor serve shutting down")
+	if err := hs.Shutdown(shut); err != nil {
+		log.Warn("http shutdown incomplete", "err", err)
+	}
+	if err := srv.Shutdown(shut); err != nil {
+		log.Warn("reviews still running at exit", "err", err)
+	}
+	if err := <-served; err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return fail(stderr, err)
+	}
+	return 0
+}
+
+// shutdownBudget is the time serve takes to stop, under the manifest's
+// terminationGracePeriodSeconds (60).
+const shutdownBudget = 45 * time.Second
+
+func envInt(key string, def int) int {
+	if v, err := strconv.Atoi(os.Getenv(key)); err == nil {
+		return v
+	}
+	return def
+}

@@ -129,3 +129,40 @@ func TestCleanRefusesOtherDirs(t *testing.T) {
 		t.Errorf("Clean left %s", d)
 	}
 }
+
+func TestFetchPRAt(t *testing.T) {
+	full := strings.Repeat("a", 40)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/repos/o/r/pulls/7" && strings.Contains(r.Header.Get("Accept"), "diff"):
+			_, _ = w.Write([]byte("diff at the current head"))
+		case r.URL.Path == "/repos/o/r/pulls/7":
+			_, _ = w.Write([]byte(`{"title":"t","body":"b","base":{"sha":"bbbbbbb"},"head":{"sha":"ccccccc"}}`))
+		case r.URL.Path == "/repos/o/r/commits/aaaaaaa" && r.Header.Get("Accept") == "application/vnd.github.sha":
+			_, _ = w.Write([]byte(full))
+		case r.URL.Path == "/repos/o/r/compare/bbbbbbb..."+full:
+			_, _ = w.Write([]byte("diff at the earlier head"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	c := &Client{BaseURL: srv.URL}
+	p, err := c.FetchPRAt(context.Background(), "o/r", 7, "aaaaaaa")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.HeadSHA != full || p.BaseSHA != "bbbbbbb" || p.Diff != "diff at the earlier head" || p.Title != "t" {
+		t.Errorf("FetchPRAt = %+v", p)
+	}
+	// A full SHA is used as given, without a lookup.
+	if p, err := c.FetchPRAt(context.Background(), "o/r", 7, full); err != nil || p.HeadSHA != full {
+		t.Errorf("full SHA: %+v, %v", p, err)
+	}
+	if _, err := c.FetchPRAt(context.Background(), "o/r", 7, "abcdef0"); err == nil {
+		t.Error("an abbreviation GitHub cannot resolve should be an error")
+	}
+	if _, err := c.FetchPRAt(context.Background(), "o/r", 7, "main; rm -rf"); err == nil {
+		t.Error("a non-SHA head should be refused")
+	}
+}

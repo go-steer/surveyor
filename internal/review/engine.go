@@ -119,16 +119,22 @@ type Coverage struct {
 	FinderCalls    int  `json:"finder_calls"`
 	FinderMaxSteps int  `json:"finder_max_steps"`
 	FinderHitCap   bool `json:"finder_hit_cap"`
+	// FinderCut is set when a finder pass was cut short because its
+	// context would overflow; what it recorded before is still verified.
+	FinderCut bool `json:"finder_cut,omitempty"`
 	// FinderSalvaged counts findings a capped finder wrote as text,
 	// recorded afterwards so they are still verified.
 	FinderSalvaged int `json:"finder_salvaged,omitempty"`
 	// VerifiersHitCap counts verifiers that reached VerifierMaxSteps.
 	VerifiersHitCap int `json:"verifiers_hit_cap"`
+	// VerifiersCut counts verifiers cut short for context before they
+	// reached a verdict; their findings are kept as plausible.
+	VerifiersCut int `json:"verifiers_cut,omitempty"`
 }
 
 // Complete reports whether nothing was cut short.
 func (c Coverage) Complete() bool {
-	return !c.DiffTruncated && !c.FinderHitCap && c.VerifiersHitCap == 0
+	return !c.DiffTruncated && !c.FinderHitCap && !c.FinderCut && c.VerifiersHitCap == 0 && c.VerifiersCut == 0
 }
 
 // Review runs the finder over the change, then verifies each finding
@@ -145,17 +151,29 @@ func Review(ctx context.Context, in Input, opt Options) (*Result, error) {
 	tracker := usage.NewTracker()
 
 	sink := &findingSink{}
-	finders := append([]adkmodel.LLM{opt.Finder}, opt.MoreFinders...)
-	runs := make([]AgentRun, len(finders))
-	errs := make([]error, len(finders))
+	instructions, err := finderInstructions(opt.FinderStyle)
+	if err != nil {
+		return nil, err
+	}
+	// One pass per finder model and instruction (a style can have several).
+	type pass struct {
+		model       adkmodel.LLM
+		instruction string
+	}
+	var passes []pass
+	for _, m := range append([]adkmodel.LLM{opt.Finder}, opt.MoreFinders...) {
+		for _, ins := range instructions {
+			passes = append(passes, pass{m, ins})
+		}
+	}
+	runs := make([]AgentRun, len(passes))
+	errs := make([]error, len(passes))
 	var wg sync.WaitGroup
-	for i, m := range finders {
+	for i, p := range passes {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			o := opt
-			o.Finder = m
-			runs[i], errs[i] = runFinder(ctx, in, o, tracker, sink)
+			runs[i], errs[i] = runFinder(ctx, in, opt, tracker, sink, p.model, p.instruction)
 		}()
 	}
 	wg.Wait()
@@ -169,8 +187,13 @@ func Review(ctx context.Context, in Input, opt Options) (*Result, error) {
 		finder.ModelCalls += r.ModelCalls
 		finder.HitStepCap = finder.HitStepCap || r.HitStepCap
 		finder.Salvaged += r.Salvaged
+		finder.Cut = finder.Cut || r.Cut
 	}
-	verified, refuted, capped, err := verifyAll(ctx, in, opt, tracker, sink.all())
+	found := sink.all()
+	if len(passes) > 1 {
+		found = dedupe(ctx, in, opt, tracker, found)
+	}
+	verified, refuted, capped, cut, err := verifyAll(ctx, in, opt, tracker, found)
 	if err != nil {
 		return nil, err
 	}
@@ -185,7 +208,9 @@ func Review(ctx context.Context, in Input, opt Options) (*Result, error) {
 			FinderMaxSteps:  opt.FinderMaxSteps,
 			FinderHitCap:    finder.HitStepCap,
 			FinderSalvaged:  finder.Salvaged,
+			FinderCut:       finder.Cut,
 			VerifiersHitCap: capped,
+			VerifiersCut:    cut,
 		},
 		Usage:    tracker.Totals(),
 		Duration: time.Since(start),
@@ -240,6 +265,9 @@ type AgentRun struct {
 	HitStepCap bool
 	// Salvaged counts findings recorded from a capped finder's text.
 	Salvaged int
+	// Cut is set when core-agent ended the turn early because the context
+	// window would overflow: the agent did not finish.
+	Cut bool
 }
 
 // RunAgent runs one turn of a sandboxed agent that can read only
@@ -259,6 +287,9 @@ func RunAgent(ctx context.Context, in Input, opt Options, tracker *usage.Tracker
 	r.HitStepCap = spec.MaxSteps > 0 && r.ModelCalls > spec.MaxSteps
 	return r, err
 }
+
+// newAgentHook, when set, sees each agent as it is built (tests).
+var newAgentHook func(AgentSpec, *agent.Agent)
 
 func newAgent(spec AgentSpec, in Input, opt Options, tracker *usage.Tracker) (*agent.Agent, error) {
 	ro, err := ReadOnlyTools(in.Workdir, in.ReadOnlyRoots...)
@@ -281,7 +312,11 @@ func newAgent(spec AgentSpec, in Input, opt Options, tracker *usage.Tracker) (*a
 	if b := opt.backendFor(spec.Model.Name()); b != "" {
 		opts = append(opts, agent.WithBillingBackend(b))
 	}
-	return agent.New(spec.Model, opts...)
+	a, err := agent.New(spec.Model, opts...)
+	if err == nil && newAgentHook != nil {
+		newAgentHook(spec, a)
+	}
+	return a, err
 }
 
 // run drives one agent turn and records each model call's usage on
@@ -295,6 +330,14 @@ func run(ctx context.Context, a *agent.Agent, prompt string, tracker *usage.Trac
 	)
 	for ev, err := range a.Run(ctx, prompt) {
 		if err != nil {
+			// core-agent cancels the turn itself when a tool result
+			// would overflow the context window. The caller's context is
+			// still live, so this is a cut, not an interruption: keep
+			// what the agent recorded and report the turn as incomplete.
+			if errors.Is(err, context.Canceled) && ctx.Err() == nil {
+				r.Cut = true
+				return r, nil
+			}
 			return r, err
 		}
 		tap.Observe(ev)
@@ -322,16 +365,12 @@ func run(ctx context.Context, a *agent.Agent, prompt string, tracker *usage.Trac
 	return r, nil
 }
 
-func runFinder(ctx context.Context, in Input, opt Options, tracker *usage.Tracker, sink *findingSink) (AgentRun, error) {
+func runFinder(ctx context.Context, in Input, opt Options, tracker *usage.Tracker, sink *findingSink, model adkmodel.LLM, instruction string) (AgentRun, error) {
 	report, err := newReportTool(sink)
 	if err != nil {
 		return AgentRun{}, err
 	}
-	instruction, err := finderInstruction(opt.FinderStyle)
-	if err != nil {
-		return AgentRun{}, err
-	}
-	spec := AgentSpec{Model: opt.Finder, Instruction: instruction, Level: opt.FinderLevel, MaxSteps: opt.FinderMaxSteps, Tools: []tool.Tool{report}}
+	spec := AgentSpec{Model: model, Instruction: instruction, Level: opt.FinderLevel, MaxSteps: opt.FinderMaxSteps, Tools: []tool.Tool{report}}
 	r, err := RunAgent(ctx, in, opt, tracker, spec, finderPrompt(in, opt.MaxDiffBytes))
 	if err != nil {
 		return r, fmt.Errorf("review: finder: %w", err)
@@ -351,9 +390,10 @@ func runFinder(ctx context.Context, in Input, opt Options, tracker *usage.Tracke
 	return r, nil
 }
 
-func verifyAll(ctx context.Context, in Input, opt Options, tracker *usage.Tracker, findings []Finding) (verified, refuted []Finding, capped int, err error) {
+func verifyAll(ctx context.Context, in Input, opt Options, tracker *usage.Tracker, findings []Finding) (verified, refuted []Finding, capped, cut int, err error) {
 	out := make([]Finding, len(findings))
 	hit := make([]bool, len(findings))
+	short := make([]bool, len(findings))
 	errs := make([]error, len(findings))
 	sem := make(chan struct{}, opt.VerifyConcurrency)
 	var wg sync.WaitGroup
@@ -363,16 +403,19 @@ func verifyAll(ctx context.Context, in Input, opt Options, tracker *usage.Tracke
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			out[i], hit[i], errs[i] = verifyOne(ctx, in, opt, tracker, f)
+			out[i], hit[i], short[i], errs[i] = verifyOne(ctx, in, opt, tracker, f)
 		}()
 	}
 	wg.Wait()
 	if err := errors.Join(errs...); err != nil {
-		return nil, nil, 0, err
+		return nil, nil, 0, 0, err
 	}
 	for i, f := range out {
 		if hit[i] {
 			capped++
+		}
+		if short[i] {
+			cut++
 		}
 		if f.Verdict == VerdictRefuted {
 			refuted = append(refuted, f)
@@ -380,25 +423,40 @@ func verifyAll(ctx context.Context, in Input, opt Options, tracker *usage.Tracke
 			verified = append(verified, f)
 		}
 	}
-	return verified, refuted, capped, nil
+	return verified, refuted, capped, cut, nil
 }
 
-func verifyOne(ctx context.Context, in Input, opt Options, tracker *usage.Tracker, f Finding) (Finding, bool, error) {
+// Verify runs one verifier over a finding, as a review does after its
+// finder, and returns the finding with its verdict. Measurement tools use it
+// to test the verifier on findings whose truth is already known.
+func Verify(ctx context.Context, in Input, opt Options, tracker *usage.Tracker, f Finding) (Finding, error) {
+	if opt.Verifier == nil {
+		return f, errors.New("review: Verifier model is required")
+	}
+	opt = withDefaults(opt)
+	f, _, _, err := verifyOne(ctx, in, opt, tracker, f)
+	return f, err
+}
+
+// verifyOne returns the finding with its verdict, and whether the
+// verifier hit its step cap or was cut short before deciding.
+func verifyOne(ctx context.Context, in Input, opt Options, tracker *usage.Tracker, f Finding) (_ Finding, capped, cut bool, _ error) {
 	box := &verdictBox{}
 	vt, err := newVerdictTool(box)
 	if err != nil {
-		return f, false, err
+		return f, false, false, err
 	}
 	spec := AgentSpec{Model: opt.Verifier, Instruction: verifierInstruction, Level: opt.VerifierLevel, MaxSteps: opt.VerifierMaxSteps, Tools: []tool.Tool{vt}}
 	r, err := RunAgent(ctx, in, opt, tracker, spec, verifierPrompt(in, f))
 	if err != nil {
-		return f, false, fmt.Errorf("review: verifier for %s:%d: %w", f.File, f.Line, err)
+		return f, false, false, fmt.Errorf("review: verifier for %s:%d: %w", f.File, f.Line, err)
 	}
 	f.Verdict, f.Reasoning = box.get()
 	if f.Verdict == "" {
+		cut = r.Cut
 		// A verifier that never decided has not confirmed anything; the
 		// finding is kept as plausible so it is not lost silently.
 		f.Verdict, f.Reasoning = VerdictPlausible, "The verifier did not reach a verdict."
 	}
-	return f, r.HitStepCap, nil
+	return f, r.HitStepCap, cut, nil
 }

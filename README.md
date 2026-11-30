@@ -22,10 +22,15 @@ surveyor review --repo go-steer/core-agent --pr 1614
 
 It checks out the pull request's head commit in a temporary directory,
 reads the repository's rules (`AGENTS.md`, else `CLAUDE.md`) from the base
-commit, and runs a finder pass and one verifier per finding with Claude on
-Vertex AI (default `claude-sonnet-5-5` at thinking level `high` in project
-`go-steer-drydock`; `--model`, `--level`, `--project`, `--region` change
-that). It prints the verified findings, or `--json`. Nothing is posted.
+commit, and runs three focused finder passes (`--finder-style lenses`: logic
+and contracts; completeness; concurrency, resources, security and API use)
+and one verifier per finding, on Vertex AI (default `claude-sonnet-5-5` at
+thinking level `high` in project `go-steer-drydock`; `--model`, `--level`,
+`--project`, `--region` change that, and `--model gemini-4-hydrogen` and the
+like run Gemini). It prints the outcome (approve, request changes, or
+comment when the review could not read the whole change), the blocking and
+pre-existing findings in full and nits one per line, or `--json`. Nothing
+is posted.
 
 The reviewer can read only the checkout and, read-only, a surveyor-owned Go
 module cache holding the change's dependencies (`--deps=false` skips it).

@@ -165,6 +165,26 @@ func (e *APIError) Error() string {
 // InstallationID returns the ID of the App's installation on owner, an
 // organization or user login. It tries the organization endpoint first and
 // falls back to the user endpoint on 404.
+// Installations returns the IDs of every installation of the App, in pages
+// of 100 until a short page.
+func (c *Client) Installations(ctx context.Context) ([]int64, error) {
+	var ids []int64
+	for page := 1; ; page++ {
+		var out []struct {
+			ID int64 `json:"id"`
+		}
+		if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/app/installations?per_page=100&page=%d", page), nil, &out); err != nil {
+			return nil, err
+		}
+		for _, in := range out {
+			ids = append(ids, in.ID)
+		}
+		if len(out) < 100 {
+			return ids, nil
+		}
+	}
+}
+
 func (c *Client) InstallationID(ctx context.Context, owner string) (int64, error) {
 	if owner == "" {
 		return 0, errors.New("ghapp: empty installation owner")

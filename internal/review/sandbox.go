@@ -43,6 +43,15 @@ import (
 // readOnly names further directories the review may read but never
 // write, such as a module cache holding the change's dependencies, so a
 // claim about a library's API can be checked against its real source.
+// reviewOutputCaps are the per-call output caps for the reviewer's tools.
+var reviewOutputCaps = map[string]config.ToolOutputPerToolCaps{
+	"read_file":       {MaxBytes: 96 * 1024, MaxLines: 2500},
+	"read_many_files": {MaxBytes: 96 * 1024, MaxLines: 2500},
+	"grep":            {MaxBytes: 48 * 1024, MaxLines: 1000},
+	"glob":            {MaxBytes: 16 * 1024, MaxLines: 300},
+	"list_dir":        {MaxBytes: 16 * 1024, MaxLines: 300},
+}
+
 func ReadOnlyTools(root string, readOnly ...string) ([]tool.Tool, error) {
 	abs, err := filepath.Abs(root)
 	if err != nil {
@@ -53,6 +62,11 @@ func ReadOnlyTools(root string, readOnly ...string) ([]tool.Tool, error) {
 	}
 	cfg := config.DefaultConfig()
 	cfg.Permissions.Mode = config.PermissionModeAllow
+	// A reviewer reads many files in parallel batches; core-agent's
+	// defaults (256KB per read) let one batch of reads overflow a 1M-token
+	// context. Smaller caps keep a batch inside it; a truncated result says
+	// so, and the reviewer can read a range instead.
+	cfg.ToolOutput.PerTool = reviewOutputCaps
 	for _, dir := range readOnly {
 		d, err := filepath.Abs(dir)
 		if err != nil {

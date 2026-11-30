@@ -60,6 +60,38 @@ type Client struct {
 }
 
 // FetchPR returns the pull request's metadata and its base...head diff.
+var shaRE = regexp.MustCompile(`^[0-9a-f]{7,40}$`)
+
+// FetchPRAt is FetchPR as of an earlier head commit of the pull request:
+// the diff is base...head from the compare API. It replays what a reviewer
+// saw at that push.
+func (c *Client) FetchPRAt(ctx context.Context, repo string, number int, head string) (review.PullRequest, error) {
+	if !shaRE.MatchString(head) {
+		return review.PullRequest{}, fmt.Errorf("source: %q is not a commit SHA", head)
+	}
+	p, err := c.FetchPR(ctx, repo, number)
+	if err != nil {
+		return p, err
+	}
+	if len(head) < 40 {
+		// Checkout fetches the head by name, which git allows only for a
+		// full SHA: resolve an abbreviation first.
+		full, err := c.get(ctx, fmt.Sprintf("/repos/%s/commits/%s", repo, head), "application/vnd.github.sha")
+		if err != nil {
+			return p, err
+		}
+		if head = strings.TrimSpace(string(full)); len(head) != 40 || !shaRE.MatchString(head) {
+			return p, fmt.Errorf("source: commit %s resolved to %q, not a full SHA", head, full)
+		}
+	}
+	diff, err := c.get(ctx, fmt.Sprintf("/repos/%s/compare/%s...%s", repo, p.BaseSHA, head), "application/vnd.github.diff")
+	if err != nil {
+		return p, err
+	}
+	p.HeadSHA, p.Diff = head, string(diff)
+	return p, nil
+}
+
 func (c *Client) FetchPR(ctx context.Context, repo string, number int) (review.PullRequest, error) {
 	if !repoName.MatchString(repo) {
 		return review.PullRequest{}, fmt.Errorf("source: %q is not owner/name", repo)

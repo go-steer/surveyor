@@ -1,0 +1,173 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package service
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+
+	"github.com/go-steer/surveyor/internal/review"
+)
+
+// diffLines maps each file in a unified diff to the new-side line numbers
+// the diff shows (added and context lines). GitHub accepts an inline
+// review comment only on such a line.
+func diffLines(diff string) map[string]map[int]bool {
+	out := map[string]map[int]bool{}
+	var file string
+	line := 0
+	for _, l := range strings.Split(diff, "\n") {
+		switch {
+		case strings.HasPrefix(l, "+++ "):
+			file = ""
+			if p, ok := strings.CutPrefix(l, "+++ b/"); ok {
+				file = p
+				out[file] = map[int]bool{}
+			}
+		case strings.HasPrefix(l, "@@ "):
+			// @@ -a,b +c,d @@
+			if i := strings.Index(l, "+"); i >= 0 {
+				rest := l[i+1:]
+				if j := strings.IndexAny(rest, ", "); j >= 0 {
+					rest = rest[:j]
+				}
+				line, _ = strconv.Atoi(rest)
+			}
+		case file == "":
+		case strings.HasPrefix(l, "+") && !strings.HasPrefix(l, "+++"):
+			out[file][line] = true
+			line++
+		case strings.HasPrefix(l, " "):
+			out[file][line] = true
+			line++
+		}
+		// Deleted lines ("-") and "\ No newline" markers don't advance the
+		// new side.
+	}
+	return out
+}
+
+// shadowNote opens every shadow-mode review so readers know it is advisory.
+const shadowNote = "**surveyor (shadow mode).** Its verdict is advisory and never blocks a merge. Inline comments are review threads like any other: fix the finding or answer it, then resolve the thread (repositories that require conversation resolution block the merge until every thread is resolved). Findings were checked by a second pass before posting."
+
+// buildReview renders a result as one COMMENT review: blocking findings
+// inline where the diff shows their line, everything else in the body.
+func buildReview(res *review.Result, diff string) (body string, comments []reviewComment) {
+	lines := diffLines(diff)
+	var inBody []review.Finding
+	for _, f := range res.Blocking() {
+		if lines[f.File][f.Line] {
+			comments = append(comments, reviewComment{Path: f.File, Line: f.Line, Side: "RIGHT", Body: findingText(f)})
+		} else {
+			inBody = append(inBody, f)
+		}
+	}
+	var b strings.Builder
+	b.WriteString(shadowNote + "\n\n")
+	if len(res.Findings) == 0 {
+		b.WriteString("No findings. ")
+	}
+	fmt.Fprintf(&b, "Outcome if enforced: **%s**.%s\n\n", outcomeWords(res.Outcome()), coverageNote(res.Coverage))
+
+	if len(inBody) > 0 {
+		b.WriteString("### Blocking, outside the diff\n\n")
+		for _, f := range inBody {
+			fmt.Fprintf(&b, "- `%s:%d` %s\n", f.File, f.Line, findingText(f))
+		}
+		b.WriteString("\n")
+	}
+	if pre := res.PreExisting(); len(pre) > 0 {
+		b.WriteString("### Pre-existing (not introduced here)\n\n")
+		for _, f := range pre {
+			fmt.Fprintf(&b, "- `%s:%d` %s\n", f.File, f.Line, oneLine(f.Summary))
+		}
+		b.WriteString("\n")
+	}
+	if nits := res.Nits(); len(nits) > 0 {
+		fmt.Fprintf(&b, "<details><summary>Nits (%d)</summary>\n\n", len(nits))
+		for _, f := range nits {
+			fmt.Fprintf(&b, "- `%s:%d` %s\n", f.File, f.Line, oneLine(f.Summary))
+		}
+		b.WriteString("\n</details>\n")
+	}
+	fmt.Fprintf(&b, "\n<sub>%d candidate findings refuted by verification · $%.2f · %s</sub>\n",
+		len(res.Refuted), res.Usage.CostUSD, res.Duration.Round(1e9))
+	return b.String(), comments
+}
+
+func findingText(f review.Finding) string {
+	return fmt.Sprintf("**%s** (%s)\n\n%s", oneLine(f.Summary), f.Verdict, strings.TrimSpace(f.FailureScenario))
+}
+
+// checkConclusion is the `surveyor` check's conclusion. The check gates on
+// surveyor having reviewed the whole change, never on its verdict: a
+// complete review ends neutral (which a required check accepts) whatever it
+// found, and blocking findings are enforced as review threads. A review
+// that could not read the whole change fails, so a person looks instead.
+func checkConclusion(res *review.Result) string {
+	if !res.Coverage.Complete() {
+		return "failure"
+	}
+	return "neutral"
+}
+
+// checkSummary is the `surveyor` check's output.
+func checkSummary(res *review.Result) checkOutput {
+	title := fmt.Sprintf("Shadow: %s", outcomeWords(res.Outcome()))
+	if !res.Coverage.Complete() {
+		title = "Review incomplete: needs a human review"
+	}
+	s := fmt.Sprintf("%d blocking, %d pre-existing, %d nits; %d refuted by verification.%s\n\nCost $%.2f, %s.",
+		len(res.Blocking()), len(res.PreExisting()), len(res.Nits()), len(res.Refuted),
+		coverageNote(res.Coverage), res.Usage.CostUSD, res.Duration.Round(1e9))
+	return checkOutput{Title: title, Summary: s}
+}
+
+func outcomeWords(o review.Outcome) string {
+	switch o {
+	case review.OutcomeApprove:
+		return "would approve"
+	case review.OutcomeRequestChanges:
+		return "would request changes"
+	default:
+		return "incomplete review, would not approve"
+	}
+}
+
+func coverageNote(c review.Coverage) string {
+	if c.Complete() {
+		return ""
+	}
+	var why []string
+	if c.DiffTruncated {
+		why = append(why, "the diff was over the prompt cap")
+	}
+	if c.FinderHitCap {
+		why = append(why, "a finder pass reached its call cap")
+	}
+	if c.FinderCut {
+		why = append(why, "a finder pass was cut short for context")
+	}
+	if c.VerifiersHitCap > 0 {
+		why = append(why, fmt.Sprintf("%d verifiers reached their call cap", c.VerifiersHitCap))
+	}
+	if c.VerifiersCut > 0 {
+		why = append(why, fmt.Sprintf("%d verifiers were cut short for context", c.VerifiersCut))
+	}
+	return " The review did not read the whole change: " + strings.Join(why, "; ") + "."
+}
+
+func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
