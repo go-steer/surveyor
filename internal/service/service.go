@@ -1,0 +1,310 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Package service is `surveyor serve`: it receives GitHub webhooks for the
+// go-steer-surveyor App, reviews each pull request head with the engine,
+// and in shadow mode posts a comment-only review and a neutral `surveyor`
+// check (docs/surveyor-app.md). Approval and the blocking check belong to
+// the approver, a separate process (docs/DESIGN.md).
+package service
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"sync"
+	"time"
+)
+
+// Runner reviews one job. The production runner is (*Reviewer).Run.
+type Runner func(ctx context.Context, j Job) error
+
+// ErrShutdown is the cause of a job's cancellation when the server shuts
+// down; errSuperseded when a newer delivery for the pull request replaces
+// it. context.Cause on the job's context tells them apart.
+var (
+	ErrShutdown   = errors.New("surveyor is shutting down")
+	errSuperseded = errors.New("a newer delivery replaced this review")
+	// errTimedOut ends a review that ran past ReviewTimeout. Unlike the
+	// causes above it is a failure, not a cancellation.
+	errTimedOut = errors.New("the review ran past its time limit")
+	// errStale refuses a delivery older than one already taken for the
+	// pull request, or a re-run of a head other than the one in review.
+	errStale = errors.New("an older head than the one already in review")
+)
+
+// Server receives webhooks and runs reviews in the background.
+type Server struct {
+	WebhookSecret []byte
+	Run           Runner
+	// Record, when set, keeps review, comment and thread activity for
+	// shadow-mode measurement.
+	Record func(ctx context.Context, a Activity) error
+	// ReviewTimeout bounds one review, retries included. Default 30m.
+	ReviewTimeout time.Duration
+	// Workers bounds reviews running at once. Default 2.
+	Workers int
+	// BodyTimeout bounds reading a webhook body. Default 30s.
+	BodyTimeout time.Duration
+	Log         *slog.Logger
+
+	once    sync.Once
+	sem     chan struct{}
+	mu      sync.Mutex
+	running map[string]running
+	// latest is the newest UpdatedAt taken per pull request.
+	latest map[string]time.Time
+	gen    uint64
+	closed bool
+	wg     sync.WaitGroup
+	base   context.Context
+	stop   context.CancelCauseFunc
+}
+
+func (s *Server) init() {
+	s.once.Do(func() {
+		n := s.Workers
+		if n <= 0 {
+			n = 2
+		}
+		s.sem = make(chan struct{}, n)
+		s.running = map[string]running{}
+		s.latest = map[string]time.Time{}
+		if s.Log == nil {
+			s.Log = slog.Default()
+		}
+		s.base, s.stop = context.WithCancelCause(context.Background())
+	})
+}
+
+// Handler serves /webhook and /healthz.
+func (s *Server) Handler() http.Handler {
+	s.init()
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "ok\n") })
+	mux.HandleFunc("POST /webhook", s.webhook)
+	return mux
+}
+
+func (s *Server) webhook(w http.ResponseWriter, r *http.Request) {
+	// The body is read before the signature can be checked: bound the
+	// time as well as the size, so an unsigned slow body can't hold the
+	// connection. (Unsupported only under test recorders.)
+	bt := s.BodyTimeout
+	if bt <= 0 {
+		bt = 30 * time.Second
+	}
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(bt))
+	body, err := io.ReadAll(io.LimitReader(r.Body, 25<<20))
+	if err != nil {
+		http.Error(w, "read error", http.StatusBadRequest)
+		return
+	}
+	event := r.Header.Get("X-GitHub-Event")
+	log := s.Log.With("event", event, "delivery", r.Header.Get("X-GitHub-Delivery"))
+	if !verifySignature(s.WebhookSecret, body, r.Header.Get("X-Hub-Signature-256")) {
+		log.Warn("webhook rejected: bad signature")
+		http.Error(w, "bad signature", http.StatusUnauthorized)
+		return
+	}
+	if a, err := parseActivity(event, body, time.Now()); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	} else if a != nil {
+		if s.Record != nil {
+			// Shutdown drains activity uploads (they are short) rather
+			// than cancelling them.
+			ok := s.start(func() {
+				ctx, cancel := context.WithTimeout(context.WithoutCancel(s.base), time.Minute)
+				defer cancel()
+				if err := s.Record(ctx, *a); err != nil {
+					s.Log.Error("recording activity failed", "event", a.Event, "repo", a.Repo, "pr", a.Number, "err", err)
+				}
+			})
+			if !ok {
+				http.Error(w, "shutting down", http.StatusServiceUnavailable)
+				return
+			}
+		}
+		log.Info("webhook recorded", "action", a.Action, "repo", a.Repo, "pr", a.Number, "actor", a.Actor)
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	job, err := parseEvent(event, body)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if job == nil {
+		log.Info("webhook ignored")
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	switch err := s.enqueue(*job); {
+	case errors.Is(err, errStale):
+		log.Info("webhook ignored: older than the head in review", "repo", job.Repo, "pr", job.Number, "head", short(job.HeadSHA))
+		w.WriteHeader(http.StatusNoContent)
+		return
+	case err != nil:
+		log.Warn("webhook refused: shutting down", "repo", job.Repo, "pr", job.Number)
+		http.Error(w, "shutting down", http.StatusServiceUnavailable)
+		return
+	}
+	log.Info("webhook queued a review", "repo", job.Repo, "pr", job.Number, "head", short(job.HeadSHA))
+	w.WriteHeader(http.StatusAccepted)
+}
+
+// start runs f in the background unless the server is shutting down.
+func (s *Server) start(f func()) bool {
+	s.init()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		f()
+	}()
+	return true
+}
+
+type running struct {
+	gen    uint64
+	head   string
+	cancel context.CancelCauseFunc
+}
+
+// enqueue starts a review, cancelling any still running for the same pull
+// request: only the newest head matters. Deliveries are ordered by the
+// pull request's updated_at, not by arrival, so a late or retried delivery
+// for an older head is refused (errStale) instead of replacing a newer
+// one. A check re-run carries no time: it replaces a review of its own
+// head, but not of another. Once shutdown begins it returns ErrShutdown.
+func (s *Server) enqueue(j Job) error {
+	s.init()
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return ErrShutdown
+	}
+	prev, busy := s.running[j.Key()]
+	switch {
+	case !j.UpdatedAt.IsZero() && j.UpdatedAt.Before(s.latest[j.Key()]):
+		s.mu.Unlock()
+		return errStale
+	case !j.UpdatedAt.IsZero():
+		s.latest[j.Key()] = j.UpdatedAt
+	case busy && prev.head != j.HeadSHA:
+		s.mu.Unlock()
+		return errStale
+	}
+	ctx, cancel := context.WithCancelCause(s.base)
+	if busy {
+		prev.cancel(errSuperseded)
+	}
+	s.gen++
+	gen := s.gen
+	s.running[j.Key()] = running{gen: gen, head: j.HeadSHA, cancel: cancel}
+	s.wg.Add(1)
+	s.mu.Unlock()
+	go func() {
+		defer s.wg.Done()
+		defer func() {
+			s.mu.Lock()
+			// Remove only our own entry; a newer job may have replaced it.
+			if cur, ok := s.running[j.Key()]; ok && cur.gen == gen {
+				delete(s.running, j.Key())
+			}
+			s.mu.Unlock()
+			cancel(nil)
+		}()
+		select {
+		case s.sem <- struct{}{}:
+		case <-ctx.Done():
+			return
+		}
+		defer func() { <-s.sem }()
+		if ctx.Err() != nil {
+			return
+		}
+		log := s.Log.With("repo", j.Repo, "pr", j.Number, "head", short(j.HeadSHA))
+		log.Info("review started")
+		timeout := s.ReviewTimeout
+		if timeout <= 0 {
+			timeout = 30 * time.Minute
+		}
+		ctx, stop := context.WithTimeoutCause(ctx, timeout, errTimedOut)
+		defer stop()
+		if err := s.Run(ctx, j); err != nil {
+			if errors.Is(err, context.Canceled) && !errors.Is(context.Cause(ctx), errTimedOut) {
+				log.Info("review cancelled", "cause", context.Cause(ctx))
+				return
+			}
+			log.Error("review failed", "err", err)
+			return
+		}
+		log.Info("review finished")
+	}()
+	return nil
+}
+
+// EnqueueIfIdle starts a review unless one is already running for the pull
+// request, whatever its head: the reconciler uses it to fill gaps without
+// interrupting work in progress. It reports whether a review was started.
+func (s *Server) EnqueueIfIdle(j Job) bool {
+	s.init()
+	s.mu.Lock()
+	_, busy := s.running[j.Key()]
+	s.mu.Unlock()
+	if busy {
+		return false
+	}
+	return s.enqueue(j) == nil
+}
+
+// Wait blocks until every started review has returned (tests, shutdown).
+func (s *Server) Wait() { s.wg.Wait() }
+
+// Shutdown stops taking work, cancels running reviews with ErrShutdown
+// (each still finishes its check, as interrupted, so it can be re-run),
+// lets activity uploads finish, and waits for all of it until ctx ends.
+func (s *Server) Shutdown(ctx context.Context) error {
+	s.init()
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+	s.stop(ErrShutdown)
+	done := make(chan struct{})
+	go func() {
+		s.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func short(sha string) string {
+	if len(sha) > 8 {
+		return sha[:8]
+	}
+	return sha
+}

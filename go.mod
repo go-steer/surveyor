@@ -3,7 +3,7 @@ module github.com/go-steer/surveyor
 go 1.26.10
 
 require (
-	github.com/go-steer/core-agent/v3 v3.2.1-0.20261126163328-1b15d2371a38
+	github.com/go-steer/core-agent/v3 v3.2.1-0.20261128230804-c8ecc7fbdff7
 	golang.org/x/oauth2 v0.38.0
 	google.golang.org/adk/v2 v2.6.0
 	google.golang.org/genai v1.79.1

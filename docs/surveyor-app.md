@@ -10,11 +10,11 @@ This is the runbook for the App surveyor reviews pull requests as, and
 the Google Cloud pieces its service runs on. It follows
 [DESIGN.md](./DESIGN.md) §3 (architecture), §6.4 (permissions) and §9
 (rollout). The first stage is **shadow mode on core-agent**:
-- surveyor reviews every non-draft PR (for now, only the maintainer's; see
-  [Shadow-mode behaviour](#shadow-mode-behaviour));
+- surveyor reviews every non-draft PR;
 - it posts its findings as a comment-only review;
-- its `surveyor` check always ends neutral, so it never blocks, approves
-  or requests changes.
+- its `surveyor` check is required: a PR can't merge until surveyor has
+  reviewed it, but the check never approves or requests changes, and a
+  complete review passes whatever it found (see below).
 
 Steps 1 to 4 and 6 are the maintainer's; step 5 is surveyor's own setup,
 done once the maintainer approved it. Steps 1 to 5 stay here as the record
@@ -195,22 +195,72 @@ On the App's settings page:
 
 ## Shadow-mode behaviour
 
+- **Inline comments are review threads.** core-agent and surveyor require
+  conversation resolution before merging (go-steer's standard ruleset does
+  too), so a blocking finding posted inline must be resolved before the PR
+  can merge (a reply alone doesn't count), as with CodeRabbit's or a
+  person's comment. The
+  verdict and the `surveyor` check stay advisory; nits and pre-existing
+  findings sit in the review body, which is not a thread.
+
 - Every non-draft PR in an installed repo gets one review per pushed head.
   A newer push cancels a review still running for an older one.
-- **For now, only the maintainer's PRs:** `SURVEYOR_AUTHORS` in
-  `deploy/surveyor.yaml` is `mastersingh24`, so PRs by anyone else are
-  skipped. Setting it to an empty value and re-applying widens shadow mode
-  to everyone, once the comments have earned trust.
+- **Every author's PRs:** `SURVEYOR_AUTHORS` in `deploy/surveyor.yaml` is
+  empty since 2026-11-29 (it started with only the maintainer's). A
+  comma-separated list limits reviews to those authors.
+- **Every review is posted,** clean ones included ("No findings. Outcome if
+  enforced: would approve."), so a PR shows that surveyor looked and lists it
+  among the reviewers.
 - **The review is a comment-only PR review** (`COMMENT`, never `APPROVE` or
   `REQUEST_CHANGES`):
   - blocking findings inline;
   - pre-existing findings and nits summarised in the review body;
   - the computed outcome stated, but not acted on.
-- **The `surveyor` check** ends neutral, with the outcome and coverage in
-  its summary. It isn't a required check.
+- **The `surveyor` check is required on core-agent** (pinned to the App, so
+  nothing else can satisfy it): a PR can't merge until surveyor has reviewed
+  its latest head. It gates on the review happening, not on the verdict:
+  - a complete review ends **neutral**, whatever it found; blocking
+    findings are enforced as review threads instead;
+  - a review that couldn't read the whole change (diff over the prompt cap,
+    a pass at its cap or cut short) ends **failure**, "Review incomplete".
+    A person's review does not clear it: either re-run the check (which
+    helps only when the cut was transient; a diff over the prompt cap stays
+    incomplete), or the maintainer reviews the change and merges past the
+    requirement;
+  - a review that errored ends **failure**, "Review failed": re-run it from
+    the Checks tab;
+  - a superseded or interrupted review ends **cancelled**; only the latest
+    head counts.
 - **Results history:** each review's full result goes to the results
   bucket. After two to three weeks it's compared with what happened to
   each PR, and with CodeRabbit's advisory comments on the same PRs.
+
+## Fault tolerance
+
+The `surveyor` check is required, so a lost review blocks a merge. The
+service heals itself:
+
+- **The reconciler:** at startup and every 5 minutes it lists each
+  installation's open, ready pull requests. It queues a review for any
+  head whose `surveyor` check is:
+  - missing: a webhook was missed, for example during a deploy, and GitHub
+    doesn't retry deliveries;
+  - stuck in progress for over 45 minutes;
+  - cancelled by a restart.
+
+  It never interrupts a review that's already running. A failed check is
+  left for a person to re-run.
+- **Retries:** a failed attempt (a model rate limit, a GitHub or git
+  hiccup) is retried after 30 seconds and again after 2 minutes. The check
+  stays in progress and says "Retrying", so a transient error never shows
+  as a failed review.
+- **Time limit:** a review that runs past 30 minutes, retries included,
+  fails ("Review failed: re-run this check") instead of holding the check.
+- **Shutdown:** on SIGTERM, running reviews end "Interrupted", and the
+  reconciler picks them up after the restart.
+
+Still open before verdict enforcement or org-wide rollout: a durable queue
+and more than one replica, so that deploys don't pause reviews at all.
 
 ## Revoking
 

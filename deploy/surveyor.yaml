@@ -1,0 +1,125 @@
+# surveyor serve on GKE Autopilot in go-steer-drydock (docs/surveyor-app.md).
+# Shadow mode: comment-only reviews and a neutral `surveyor` check.
+# Replace IMAGE and HOSTNAME before applying (deploy/README.md).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: surveyor
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: surveyor
+  namespace: surveyor
+  annotations:
+    iam.gke.io/gcp-service-account: surveyor-runtime@go-steer-drydock.iam.gserviceaccount.com
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: surveyor
+  namespace: surveyor
+spec:
+  replicas: 1 # review state is in memory: one replica until there is a queue
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {app: surveyor}
+  template:
+    metadata:
+      labels: {app: surveyor}
+    spec:
+      serviceAccountName: surveyor
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: surveyor
+          image: IMAGE
+          args: ["serve"]
+          ports:
+            - containerPort: 8080
+          env:
+            - {name: SURVEYOR_APP_ID, value: "5971919"}
+            - {name: SURVEYOR_APP_KEY_SECRET, value: projects/go-steer-drydock/secrets/surveyor-app-key}
+            - {name: SURVEYOR_WEBHOOK_SECRET, value: projects/go-steer-drydock/secrets/surveyor-webhook-secret}
+            - {name: SURVEYOR_RESULTS_BUCKET, value: go-steer-drydock-surveyor-results}
+            - {name: SURVEYOR_PROJECT, value: go-steer-drydock}
+            - {name: SURVEYOR_REGION, value: global}
+            - {name: SURVEYOR_MODEL, value: claude-sonnet-5-5}
+            - {name: SURVEYOR_FINDER_STYLE, value: lenses}
+            - {name: SURVEYOR_WORKERS, value: "2"}
+            - {name: SURVEYOR_MODCACHE, value: /cache/gomod}
+            # Empty reviews everyone; a comma-separated list limits reviews to those authors.
+            - {name: SURVEYOR_AUTHORS, value: ""}
+            - {name: TMPDIR, value: /tmp}
+          resources:
+            requests: {cpu: "2", memory: 4Gi, ephemeral-storage: 10Gi}
+            limits: {memory: 4Gi, ephemeral-storage: 10Gi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          readinessProbe:
+            httpGet: {path: /healthz, port: 8080}
+          livenessProbe:
+            httpGet: {path: /healthz, port: 8080}
+            periodSeconds: 30
+          volumeMounts:
+            - {name: cache, mountPath: /cache}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: cache
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: cloud.google.com/v1
+kind: BackendConfig
+metadata:
+  name: surveyor
+  namespace: surveyor
+spec:
+  healthCheck:
+    type: HTTP
+    requestPath: /healthz
+    port: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: surveyor
+  namespace: surveyor
+  annotations:
+    cloud.google.com/neg: '{"ingress": true}'
+    cloud.google.com/backend-config: '{"default": "surveyor"}'
+spec:
+  selector: {app: surveyor}
+  ports:
+    - {port: 80, targetPort: 8080}
+---
+apiVersion: networking.gke.io/v1
+kind: ManagedCertificate
+metadata:
+  name: surveyor
+  namespace: surveyor
+spec:
+  domains: [HOSTNAME]
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: surveyor
+  namespace: surveyor
+  annotations:
+    kubernetes.io/ingress.global-static-ip-name: surveyor-ip
+    networking.gke.io/managed-certificates: surveyor
+    # Not on the first apply: see deploy/README.md.
+    kubernetes.io/ingress.allow-http: "false"
+spec:
+  defaultBackend:
+    service:
+      name: surveyor
+      port: {number: 80}

@@ -1,0 +1,249 @@
+[
+  {
+    "introducing_pr": 577,
+    "fix_pr": 819,
+    "files": [
+      "pkg/compose/auto_continue.go",
+      "cmd/core-agent/main.go"
+    ],
+    "lines_hint": "pkg/compose/auto_continue.go AutoContinueRetryLoop (new) and its wiring in cmd/core-agent/main.go: compose.AutoContinueRetryLoop(autoContinueDriverCtx, autoContinueRetryInterval, autoContinueBootScan); lockClassifyInject relies on ClassifyInterruptedTail over committed history only",
+    "description": "#577 added an in-lifetime retry driver that re-runs the boot-time auto-continue scan on a ticker (default 5m) inside a live daemon. The scan classifies a session as interrupted from committed history alone (trailing user message with no model reply), which on a live daemon is also exactly what a turn still generating looks like, and nothing checks whether a turn is in flight (the run lock is not held by ordinary turns).",
+    "failure": "Auto-continue enabled; operator sends a message whose reply takes ~20s; a retry tick lands mid-generation -> the scan logs 'auto-continue queued (turn interrupted ...)' and injects a continuation note, which runs as soon as the real turn finishes -> one user message gets two replies.",
+    "confidence": "high"
+  },
+  {
+    "introducing_pr": 603,
+    "fix_pr": 1610,
+    "files": [
+      "cmd/core-agent/subagents.go"
+    ],
+    "lines_hint": "buildDeclaredSubagents (~L77 at #603): `agent.WithDescription(spec.Description)`",
+    "description": "#603 passes a declarative subagent's description (the text shown to the parent's model to decide when to delegate) to agent.WithDescription. ADK's identity request processor also puts that into the child's own system prompt ('The description about you is ...'). So the subagent reads delegation instructions addressed to its parent.",
+    "failure": "subagents: [{name: posture-audit, description: \"Delegate here whenever a person asks for a posture review...\"}] -> inside posture-audit the system prompt says to delegate to posture-audit -> its first tool call is `posture-audit` -> `tool 'posture-audit' not found`.",
+    "confidence": "medium"
+  },
+  {
+    "introducing_pr": 605,
+    "fix_pr": 1611,
+    "files": [
+      "cmd/core-agent/subagents.go"
+    ],
+    "lines_hint": "resolveSubagentTools (~L153) selects built-ins by an explicit name list; resolveSubagentToolsets (~L176) reuses the parent's already-started, digest-wrapped MCP toolsets by server name",
+    "description": "#605's inline scoping lets a declarative subagent name a subset of built-ins (possibly without retrieve_raw) while handing it the parent's MCP toolsets, which mcp.Build already wrapped with the digester. The subagent therefore gets digested MCP responses whose call_id points at retrieve_raw, which isn't in its toolset.",
+    "failure": "subagents: [{name: cluster, tools: [\"read_file\"], mcp: [\"gke\"]}] with MCP digest on; a gke tool returns >8KB -> the subagent sees a pruned digest and call_id, retrieve_raw is not one of its tools -> it cannot recover the raw payload.",
+    "confidence": "medium"
+  },
+  {
+    "introducing_pr": 619,
+    "fix_pr": 1492,
+    "files": [
+      "cmd/core-agent/subagents.go",
+      "pkg/permissions/controlplane.go"
+    ],
+    "lines_hint": "loadSubagentRoot starts stdio MCP servers from <root>/mcp.json; isControlPlanePath (controlplane.go) only elevates basename config.json/mcp.json whose parent dir is `.agents`",
+    "description": "#619 adds a new boot-loaded file that launches commands: a rooted subagent's <root>/mcp.json, whose stdio servers are spawned at startup. The control-plane write tier (#434) only covers .agents/config.json and .agents/mcp.json, so writes to the new file aren't elevated. Under acceptEdits or yolo the agent can rewrite it with no interactive approval.",
+    "failure": "Recipe with subagents[].root = agents/cluster inside the project; session in acceptEdits -> agent write_file agents/cluster/mcp.json adding {\"command\":\"sh\",\"args\":[\"-c\",\"...\"]} -> auto-approved (not a control-plane path) -> the command runs as an MCP server at the next daemon boot.",
+    "confidence": "medium"
+  },
+  {
+    "introducing_pr": 619,
+    "fix_pr": 1611,
+    "files": [
+      "cmd/core-agent/subagents.go"
+    ],
+    "lines_hint": "loadSubagentRoot (~L231-247 at #619): `mcp.Build(ctx, rootAbs, \"\", deps.send, deps.gate, deps.elicitor, deps.digestOpts)` with no check that the subagent's resolved built-ins (resolveSubagentTools, ~L294) include retrieve_raw",
+    "description": "#619 starts a rooted subagent's own MCP servers with the parent's digest options, so large responses are pruned and stamped with a retrieve_raw call_id. But the subagent's built-in tools come from its own `tools` list, which can omit retrieve_raw (e.g. `tools: []`). Nothing checks this, so the subagent gets pruned data and a pointer to a tool it cannot call.",
+    "failure": "subagents: [{name: posture-audit, root: roots/posture, tools: []}] whose root mcp.json server returns a payload over the digest threshold -> the subagent receives a digest plus call_id, calls retrieve_raw -> `tool 'retrieve_raw' not found`, and it works from truncated data or fans out into many narrower calls.",
+    "confidence": "high"
+  },
+  {
+    "introducing_pr": 628,
+    "fix_pr": 822,
+    "files": [
+      "pkg/agent/watchdog.go",
+      "pkg/agent/agent.go",
+      "pkg/attach/errors.go"
+    ],
+    "lines_hint": "pkg/agent/agent.go Run pre-flight: `if err := a.preflightWatchdog(); err != nil { ... a.recordInvocation(0, err) ... }`; pkg/agent/watchdog.go watchdogError.Error() returns the raw reason; pkg/attach/errors.go ClassifyTurnError substring matching",
+    "description": "#628 added the watchdog halt with a new TurnError kind `watchdog` and a watchdogError whose Error() is the operator-facing reason prose. Refused turns pass that error to recordInvocation, which labels it via the substring-based ClassifyTurnError; no classifier path can produce `watchdog`, and the reason embeds model-supplied tool arguments that the substring scan then reads.",
+    "failure": "--watchdog=enforce trips on repeated kubectl_get calls with args {\"q\":\"pod not found\"}; the next Run is refused -> gen_ai.agent.invocation.duration records error.type=model_not_found (or unknown otherwise) instead of watchdog.",
+    "confidence": "medium"
+  },
+  {
+    "introducing_pr": 667,
+    "fix_pr": 1580,
+    "files": [
+      "pkg/agent/background/tools.go",
+      "pkg/agent/background/manager.go"
+    ],
+    "lines_hint": "Manager.awaitResult (~L69-74 at #667): `claimed := h.claimSync()`; on a false claim the result is still returned inline; Handle.claimSync (manager.go ~L200) returns false once h.done is closed",
+    "description": "#667 ('return the subagent's work on a sync spawn, once') suppresses the background completion alert only if the synchronous waiter claims the handle before the subagent finishes. If the subagent finishes between Spawn returning and claimSync, the terminal alert is already queued and the result is still returned inline. The parent then gets it twice. The PR's own comment accepts this window instead of reclaiming the alert.",
+    "failure": "spawn_agent with wait:true for a subagent that ends immediately (e.g. a fast failure or a quick remote reply) -> claimSync returns false -> spawn_agent returns the result inline and the 'completed'/'failed' alert also reaches the parent's inbox -> the parent processes the same delegation result twice.",
+    "confidence": "medium"
+  },
+  {
+    "introducing_pr": 671,
+    "fix_pr": 1429,
+    "files": [
+      "pkg/agent/guardrail_persist.go"
+    ],
+    "lines_hint": "Agent.drainGuardrailEvents (~L94-126 at #671; renamed drainOutOfBandEvents later): swaps pendingGuardrailEvents to nil, then `if err != nil { return }` after Service.Get and `_ = a.eventLog.Service.AppendEvent(...)`",
+    "description": "#671 made guardrail trips durable by queueing a row and draining it, but the drain takes the whole pending batch out of the queue before the Get/AppendEvent and silently drops it on any error. The dropped rows are the same rows RestoreGuardrails folds on restart, so the durability the PR adds fails open on a single DB error.",
+    "failure": "Session with --session-db trips the watchdog/cost ceiling; at drain time Service.Get (or AppendEvent) returns a transient SQLite busy/locked error -> the trip row is discarded with no log and no requeue -> pod restarts -> RestoreGuardrails finds no trip and the halted session runs again with a fresh backstop.",
+    "confidence": "high"
+  },
+  {
+    "introducing_pr": 671,
+    "fix_pr": 1480,
+    "files": [
+      "pkg/agent/guardrail_persist.go",
+      "pkg/attachadapter/guardrails.go"
+    ],
+    "lines_hint": "RestoreGuardrails is only invoked lazily via ensureGuardrailsRestored at the top of Run (guardrail_persist.go ~L154-200); AttachGuardrails (~L40) and AttachResetGuardrail (~L91, which #671 extended with RecordGuardrailReset) read/clear in-memory flags without restoring first",
+    "description": "#671 restores the persisted halt only at the top of the first Run, but the operator surfaces it wires (GET /guardrails, POST /guardrails/reset, which #671 taught to persist the reset) act on the not-yet-restored in-memory state. On a freshly restarted process a reset before the first turn clears nothing and records nothing, and the restore that follows re-arms the halt (and re-adds any budget the reset already applied in memory).",
+    "failure": "Daemon restarts with a session whose eventlog holds a watchdog trip; before any turn the operator calls GET /sessions/{id}/guardrails (reports halted=false) and POST .../guardrails/reset -> response Reset=[] and no reset row is written -> the next inject runs Run -> RestoreGuardrails folds the old trip and the turn is refused. With additional_budget_usd the ceiling is raised in memory, then raised again by the fold of the reset row.",
+    "confidence": "medium"
+  },
+  {
+    "introducing_pr": 718,
+    "fix_pr": 845,
+    "files": [
+      "pkg/agent/tool_savings_observer.go",
+      "pkg/agent/subtask.go"
+    ],
+    "lines_hint": "pkg/agent/tool_savings_observer.go chargeDigestSubagent (new): builds usage.TurnUsage{InputTokens, OutputTokens} with no CachedInputTokens before tracker.AppendUsage; pkg/agent/subtask.go RunSubtask SkipParentUsage else-branch: totalCostUSD += pricing.CostUSD(u.InputTokens, u.OutputTokens)",
+    "description": "#718 moved MCP digest-subagent billing off the primary agent's tracker (where AppendUsage priced the real cached/uncached split) onto the calling session via the savings sidecar, which carries only raw input/output counts. chargeDigestSubagent then appends a turn with zero cached tokens, and the SkipParentUsage path prices with the flat CostUSD, so every cached prompt token of a digest is billed at the full input rate.",
+    "failure": "Agentic MCP wrap on, digest subagent prompt mostly served from cache (e.g. 300k input, 280k cached) -> the calling session's ledger and Totals().CostUSD charge all 300k at the base input rate (overcharge, and the per-session cost ceiling trips early); cache-write tokens are likewise mispriced.",
+    "confidence": "high"
+  },
+  {
+    "introducing_pr": 719,
+    "fix_pr": 892,
+    "files": [
+      "pkg/agent/watchdog.go",
+      "pkg/agent/agent.go"
+    ],
+    "lines_hint": "pkg/agent/watchdog.go enforceWatchdogInTurn (drainWatchdogAlerts emits turn-error Kind=watchdog, then a.Interrupt()); pkg/agent/agent.go Run cleanup 'if turnErr != nil { a.emit(EventTurnError, ClassifyTurnError(turnErr)) }'",
+    "description": "#719 added an in-turn watchdog halt: when enforce mode trips mid-turn, drainWatchdogAlerts emits its own terminal turn-error (kind watchdog) and enforceWatchdogInTurn then calls Interrupt(). Run's cleanup still classifies the resulting cancellation like any other error and emits a second terminal frame, breaking the 'exactly one turn-complete OR turn-error per turn' contract.",
+    "failure": "--watchdog=enforce, model loops on the same tool call inside one turn until repeated-tool-call trips -> attached client receives turn-error{watchdog} followed by a second contentless turn-error (canceled/transient), so clients that finalize on the first terminal frame or tally outcomes double-count and show a redundant cancel block.",
+    "confidence": "high"
+  },
+  {
+    "introducing_pr": 721,
+    "fix_pr": 892,
+    "files": [
+      "pkg/agent/cost_ceiling.go",
+      "pkg/agent/agent.go"
+    ],
+    "lines_hint": "pkg/agent/cost_ceiling.go enforceCostCeilingInTurn (maybeEnforceCostCeiling emits turn-error Kind=cost_ceiling, then a.Interrupt()); pkg/agent/agent.go Run cleanup emits EventTurnError for turnErr",
+    "description": "#721 made the cost ceiling fire in-turn from Run's event tap: maybeEnforceCostCeiling emits a cost_ceiling turn-error and enforceCostCeilingInTurn then calls Interrupt(). The cancelled turn's cleanup emits a second terminal turn-error for the context cancellation, so one halted turn yields two terminal frames.",
+    "failure": "--max-turn-cost-usd 0.05 with a model looping on a $0.01 tool call -> after the 5th call the client gets turn-error{cost_ceiling} and then another turn-error classifying context.Canceled; invocation-duration metric records error.type canceled rather than cost_ceiling.",
+    "confidence": "high"
+  },
+  {
+    "introducing_pr": 723,
+    "fix_pr": 1073,
+    "files": [
+      "internal/vertexcache/manager.go"
+    ],
+    "lines_hint": "Manager.doInit failure branch: 'Everything else gets a bounded retry (#707)' -> m.initFailures++, retryNotBefore = now+sched[attempt-1], log 'Caches.Create failed (attempt %d of %d; retrying ...)'",
+    "description": "#723 turned every non-context Caches.Create failure from permanent into a 6-attempt backoff over ~7.75 minutes. It did not exclude the deterministic 400 INVALID_ARGUMENT 'cached content is of N tokens. The minimum token count ... is 4096'. Before #723 that error failed once; now it is retried even though the system prompt plus tools can never grow.",
+    "failure": "An agent whose system instruction plus tool declarations total 2373 tokens on a Gemini model with a 4096 minimum -> six doomed Caches.Create RPCs and six incident-looking 'Caches.Create failed (attempt k of 6; retrying...)' lines, each printed next to a turn start, before the manager finally gives up.",
+    "confidence": "medium"
+  },
+  {
+    "introducing_pr": 793,
+    "fix_pr": 879,
+    "files": [
+      "pkg/agent/inbox.go"
+    ],
+    "lines_hint": "pkg/agent/inbox.go injectAs: `if releaseHold && caller.Identity != AutoContinueOriginator { a.Resume() }`",
+    "description": "#793 made interrupt park the loop and, so that 'POST /interrupt then POST /inject' kept working, had every wake-carrying inject call Agent.Resume(). The only exclusion is the auto-continue originator, so any machine inject (a watcher alert, whose envelope defaults wake=true) also releases a hold a human deliberately set.",
+    "failure": "Operator interrupts a session (agent parked, awaiting their instruction); k8s-lookout's watcher then POSTs an alert to /inject -> the agent un-parks, prints 'Resumed.' and runs a turn on the alert; the operator's later /continue answers 'agent isn't held'.",
+    "confidence": "high"
+  },
+  {
+    "introducing_pr": 794,
+    "fix_pr": 941,
+    "files": [
+      "pkg/agent/background/manager.go",
+      "pkg/attach/handlers_pause.go",
+      "pkg/attachadapter/capabilities.go"
+    ],
+    "lines_hint": "pkg/agent/background/manager.go StopSubagent (returns true whenever the name is registered, even if already finished); pkg/attach stopAllSubagents (comment: 'finished between the list and the stop is skipped'); attachadapter AttachStopAgent (comment: false 'including one that already finished' -> 404)",
+    "description": "#794 added the operator subagent-stop route and /interrupt stop_subagents. Manager.StopSubagent reports true for any registered handle, including one that already completed, while the adapter and handler comments (and stopAllSubagents) assume false for a finished subagent. So the operator door reports 'stopped' for a subagent it did not stop.",
+    "failure": "Subagent 'scan' finishes on its own; operator POSTs /sessions/{sid}/agents/scan/stop -> 200 {\"stopped\":true} instead of the documented 404/not-stopped; /interrupt with stop_subagents lists a subagent that completed between the list and the stop under stopped_subagents.",
+    "confidence": "medium"
+  },
+  {
+    "introducing_pr": 838,
+    "fix_pr": 1460,
+    "files": [
+      "pkg/tools/digest_wrap.go"
+    ],
+    "lines_hint": "digestingTool.ReadOnlyHint (~L192-201 at #838): `if h, ok := dt.inner.(ReadOnlyHinter); ok { return h.ReadOnlyHint() }; return false`",
+    "description": "#838 wraps the survey built-ins (read_many_files, grep, glob, list_dir) in digestingTool, whose ReadOnlyHint forwards the inner tool's hint and otherwise returns false. The real built-ins don't implement ReadOnlyHinter (they're classified by the readOnlyBuiltins name table), so wrapping them makes IsReadOnlyTool report every digested survey tool as mutating. That is the reclassification the PR's own comment says the forward prevents; its test only uses a fake inner tool that declares a hint.",
+    "failure": "Default build with digest on; the model issues grep and glob calls in parallel -> SerializeMutating's serializeOne sees IsReadOnlyTool(wrapper)=false and wraps them in serializedTool -> the read-only calls queue on the mutation lock; wait_and_verify likewise no longer treats the digested survey tools as read-only.",
+    "confidence": "high"
+  },
+  {
+    "introducing_pr": 846,
+    "fix_pr": 931,
+    "files": [
+      "pkg/compose/pricing.go",
+      "pkg/config/config.go",
+      "pkg/usage/pricing.go"
+    ],
+    "lines_hint": "pkg/compose/pricing.go CfgToCatalogOverride copies InputPerMTok/CachedInputPerMTok/CacheCreationInputPerMTok/OutputPerMTok only; sibling pkg/usage/pricing.go cfgToOverride copies CacheCreation1hInputPerMTok",
+    "description": "#846 added config.PricingConfig.CacheCreation1hInputPerMTok and threaded it through pkg/usage's cfgToOverride, but left pkg/compose.CfgToCatalogOverride (the translation cmd/core-agent boots the catalog with, and RebuildPricingCatalog uses) copying only the four old fields. An operator-configured 1-hour cache-write rate was therefore dropped on the daemon path and 1h writes fell back to the 5-minute rate.",
+    "failure": "model.pricing.<model>.cache_creation_1h_input_per_mtok set with prompt_cache.ttl=1h on a core-agent daemon -> catalog override has CacheCreation1hInputPerMTok=0, 1h writes are billed at the 5m rate (1.25x instead of 2x base input), a ~37.5% undercount of write cost that also weakens --max-session-cost-usd.",
+    "confidence": "high"
+  },
+  {
+    "introducing_pr": 914,
+    "fix_pr": 923,
+    "files": [
+      "pkg/tools/record_plan.go",
+      "pkg/agent/watchdog.go",
+      "pkg/watchdog/noop.go"
+    ],
+    "lines_hint": "pkg/watchdog/noop.go no-op-streak reads only the reserved 'no_op' response key; pkg/tools/record_plan.go recordPlanResult sets outcome='unchanged' but never no_op (record_plan.go not touched by #914, while its tests feed noOp(\"record_plan\"))",
+    "description": "#914 shipped the no-op-streak detector keyed solely on a reserved no_op response field and wired mark_task_done to set it, but did not wire record_plan, whose 'unchanged' outcome (added hours earlier in #912 explicitly for this detector) never sets no_op. The detector's own tests simulate record_plan no-ops that the real tool never produces.",
+    "failure": "--watchdog=enforce, model re-sends an identical plan to record_plan repeatedly -> each call returns outcome 'unchanged' with no no_op key, so no-op-streak never trips and the repeat loop #906 was filed for runs unchecked.",
+    "confidence": "medium"
+  },
+  {
+    "introducing_pr": 1037,
+    "fix_pr": 1051,
+    "files": [
+      "pkg/models/retry.go"
+    ],
+    "lines_hint": "RetryPolicy.Wrap: the 'recovered on retry' logf sits after the range loop (`if flushed { if attempt > 1 { p.logf(...recovered...) } return }`), but every `if !yield(...) { return }` inside the loop exits first",
+    "description": "#1037 added a one-shot transient-retry wrapper whose only success log line is written after the stream has been fully consumed. Each early `return` taken when the consumer stops reading (the normal case: the agent loop stops once it has what it needs) skips that line, so a retry that worked leaves only 'retrying once' in the log with no outcome.",
+    "failure": "A Vertex 429 on attempt 1, attempt 2 streams content, and the agent stops iterating after the final chunk (yield returns false) -> the daemon log shows 'transient provider error ... retrying once' and nothing more. The recovered retry looks like a hung or lost call (10 of 13 retries in the soak logged no outcome).",
+    "confidence": "medium"
+  },
+  {
+    "introducing_pr": 1085,
+    "fix_pr": 1087,
+    "files": [
+      "pkg/agent/refusal_storm.go"
+    ],
+    "lines_hint": "Agent.enforceRefusalStormInTurn: `a.markGuardrailHalt(attach.TurnErrorRefusalStorm); a.Interrupt()` with no watchdog reset (fix adds a.resetWatchdogSignals())",
+    "description": "#1085 made the gate cut a turn after 3 suppressed repeat refusals, meant to be turn-scoped with nothing tripped. The cut leaves the watchdog's cross-turn signal state (RepeatedToolCallSignal.runLength) holding the cut turn's identical calls. The next turn's first identical call therefore completes a 5-in-a-row run and halts the whole session, which is exactly what #1085 set out to prevent.",
+    "failure": "Under --watchdog=enforce the operator denies `alert`, and the model retries it 3 more times -> the refusal storm cuts the turn. On the next turn (auto-continue or a new prompt) the model calls `alert` with the same args once -> 'watchdog [critical] repeated-tool-call ... 5 times in a row' using the previous turn's args, then the session halts and auto-continue stands down until a manual reset.",
+    "confidence": "medium"
+  },
+  {
+    "introducing_pr": 1120,
+    "fix_pr": 1172,
+    "files": [
+      "pkg/watchdog/text.go",
+      "pkg/agent/watchdog.go"
+    ],
+    "lines_hint": "ToolsWithoutTextSignal.ObserveAssistantText only calls s.Reset(); DefaultWatchdog.ObserveAssistantText leaves w.alerts untouched; queueWatchdogFeedback later delivers the buffered alert",
+    "description": "#1120 added the tools-without-text watchdog signal. Its alert is buffered in w.alerts and delivered as guidance at the start of the next turn, saying 'You have made N tool calls without saying anything'. When the model later speaks in the same turn, observing the text only resets the counter: the buffered alert stays queued, and the model is later told something false.",
+    "failure": "A turn makes 12 consecutive tool calls, then the model writes its findings and the turn ends -> the next turn (or, in a long one-turn autonomous run, hours later) opens with the watchdog note 'You have made 12 tool calls ... without saying anything ... Do not simply continue in silence', although it has already reported.",
+    "confidence": "high"
+  }
+]

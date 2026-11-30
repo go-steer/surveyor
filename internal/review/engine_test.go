@@ -24,7 +24,12 @@ import (
 	"time"
 
 	adkmodel "google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/tool"
 	"google.golang.org/genai"
+
+	"github.com/go-steer/core-agent/v3/pkg/agent"
+	"github.com/go-steer/core-agent/v3/pkg/permissions"
+	"github.com/go-steer/core-agent/v3/pkg/usage"
 )
 
 // scriptLLM answers each request with step(req); a nil content ends the
@@ -183,6 +188,17 @@ func TestDiffHelpers(t *testing.T) {
 	}
 }
 
+// finalReportCall reports whether req is core-agent's last call at a step
+// cap: tools stay declared (Claude binds thinking to them) but function
+// calling is NONE.
+func finalReportCall(req *adkmodel.LLMRequest) bool {
+	if req.Config == nil || len(req.Config.Tools) == 0 {
+		return true
+	}
+	tc := req.Config.ToolConfig
+	return tc != nil && tc.FunctionCallingConfig != nil && tc.FunctionCallingConfig.Mode == genai.FunctionCallingConfigModeNone
+}
+
 // systemText is the request's system instruction.
 func systemText(req *adkmodel.LLMRequest) string {
 	var b strings.Builder
@@ -205,7 +221,7 @@ func TestReviewCoverage(t *testing.T) {
 	var finderSystem string
 	busy := func(call *genai.FunctionCall) *scriptLLM {
 		return &scriptLLM{step: func(req *adkmodel.LLMRequest) *genai.Content {
-			if req.Config == nil || len(req.Config.Tools) == 0 {
+			if finalReportCall(req) {
 				return &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "out of calls"}}}
 			}
 			if strings.Contains(systemText(req), "reviewing a pull request") {
@@ -296,7 +312,7 @@ func TestReviewSalvagesCappedFinder(t *testing.T) {
 	mustWrite(t, root+"/main.go", "package main\n")
 	in := Input{PR: PullRequest{Repo: "o/r", Number: 1, Diff: "diff --git a/main.go b/main.go\n"}, Workdir: root}
 	finder := &scriptLLM{step: func(req *adkmodel.LLMRequest) *genai.Content {
-		if req.Config == nil || len(req.Config.Tools) == 0 {
+		if finalReportCall(req) {
 			return &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "Findings: main.go:1 (important) the slice index panics on empty input."}}}
 		}
 		return calls(&genai.FunctionCall{ID: "s", Name: "stat", Args: map[string]any{"path": "main.go"}})
@@ -321,5 +337,158 @@ func TestReviewSalvagesCappedFinder(t *testing.T) {
 	}
 	if len(res.Findings) != 1 || res.Findings[0].Verdict != VerdictConfirmed || res.Coverage.FinderSalvaged != 1 || !res.Coverage.FinderHitCap {
 		t.Errorf("findings = %+v, coverage = %+v; want the salvaged finding verified", res.Findings, res.Coverage)
+	}
+}
+
+func TestReviewFinderStyles(t *testing.T) {
+	root := t.TempDir()
+	mustWrite(t, root+"/main.go", "package main\n")
+	in := Input{PR: PullRequest{Repo: "o/r", Number: 1, Diff: "diff --git a/main.go b/main.go\n"}, Workdir: root}
+	var mu sync.Mutex
+	var systems []string
+	finder := &scriptLLM{step: func(req *adkmodel.LLMRequest) *genai.Content {
+		mu.Lock()
+		systems = append(systems, systemText(req))
+		mu.Unlock()
+		return nil
+	}}
+	quiet := &scriptLLM{step: func(*adkmodel.LLMRequest) *genai.Content { return nil }}
+
+	if _, err := Review(context.Background(), in, Options{Finder: finder, Verifier: quiet, FinderStyle: FinderLenses}); err != nil {
+		t.Fatal(err)
+	}
+	if len(systems) != 3 {
+		t.Fatalf("lenses ran %d passes, want 3", len(systems))
+	}
+	for _, want := range []string{"logic and contracts", "completeness and consistency", "concurrency, resources, security"} {
+		found := 0
+		for _, s := range systems {
+			if strings.Contains(s, want) {
+				found++
+			}
+		}
+		if found != 1 {
+			t.Errorf("%d lens passes focus on %q, want exactly 1", found, want)
+		}
+	}
+
+	systems = nil
+	if _, err := Review(context.Background(), in, Options{Finder: finder, Verifier: quiet, FinderStyle: FinderOmissions}); err != nil {
+		t.Fatal(err)
+	}
+	if len(systems) != 1 || !strings.Contains(systems[0], "A missing update is a defect") || !strings.Contains(systems[0], "a missed defect costs more here") {
+		t.Errorf("omissions should be one broad pass with the completeness check:\n%v", systems)
+	}
+}
+
+// interruptLLM records a finding on its first call, then interrupts its
+// own agent mid-turn, which is how core-agent's context-budget guard cuts
+// a turn whose next request would overflow the window
+// (Agent.cutTurnForContextBudget -> Interrupt).
+type interruptLLM struct {
+	calls     int
+	interrupt func()
+}
+
+func (c *interruptLLM) Name() string { return "interrupt" }
+
+func (c *interruptLLM) GenerateContent(ctx context.Context, _ *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
+	c.calls++
+	n := c.calls
+	return func(yield func(*adkmodel.LLMResponse, error) bool) {
+		if n == 1 {
+			yield(&adkmodel.LLMResponse{Content: calls(finding("f", "main.go", 1, "important", "Recorded before the cut")), TurnComplete: true}, nil)
+			return
+		}
+		c.interrupt()
+		<-ctx.Done()
+		yield(nil, ctx.Err())
+	}
+}
+
+func TestRunTreatsInternalCutAsIncomplete(t *testing.T) {
+	root := t.TempDir()
+	mustWrite(t, root+"/main.go", "package main\n")
+	in := Input{PR: PullRequest{Repo: "o/r", Number: 1}, Workdir: root}
+	sink := &findingSink{}
+	report, err := newReportTool(sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &interruptLLM{}
+	tracker := usage.NewTracker()
+	a, err := newAgent(AgentSpec{Model: m, Instruction: "review", MaxSteps: 10, Tools: []tool.Tool{report}}, in, Options{}, tracker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.interrupt = func() { a.Interrupt() }
+	r, err := run(permissions.WithWorkDir(context.Background(), root), a, "go", tracker, Options{})
+	if err != nil {
+		t.Fatalf("an internal cut should not be an error: %v", err)
+	}
+	if !r.Cut {
+		t.Errorf("run = %+v; want Cut", r)
+	}
+	if got := sink.all(); len(got) != 1 || got[0].Summary != "Recorded before the cut" {
+		t.Errorf("findings = %+v; want the one recorded before the cut", got)
+	}
+
+	// A cancellation by the caller is still an error.
+	ctx, cancel := context.WithCancel(context.Background())
+	m2 := &interruptLLM{interrupt: cancel}
+	a2, err := newAgent(AgentSpec{Model: m2, Instruction: "review", MaxSteps: 10, Tools: []tool.Tool{report}}, in, Options{}, tracker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := run(permissions.WithWorkDir(ctx, root), a2, "go", tracker, Options{}); err == nil {
+		t.Error("a cancelled caller context should be an error")
+	}
+}
+
+// TestReviewCountsCutVerifier: a verifier cut for context before its
+// verdict keeps the finding as plausible, and the review is incomplete.
+func TestReviewCountsCutVerifier(t *testing.T) {
+	root := t.TempDir()
+	mustWrite(t, root+"/main.go", "package main\n")
+	in := Input{PR: PullRequest{Repo: "o/r", Number: 1}, Workdir: root}
+	finder := &scriptLLM{step: func(req *adkmodel.LLMRequest) *genai.Content {
+		if hasToolResponse(req) {
+			return nil
+		}
+		return calls(finding("f", "main.go", 1, "nit", "A nit"))
+	}}
+	verifier := &cutLLM{}
+	newAgentHook = func(spec AgentSpec, a *agent.Agent) {
+		if spec.Model == adkmodel.LLM(verifier) {
+			verifier.agent.Store(a)
+		}
+	}
+	defer func() { newAgentHook = nil }()
+	res, err := Review(context.Background(), in, Options{Finder: finder, Verifier: verifier, FinderStyle: FinderBroad})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Findings) != 1 || res.Findings[0].Verdict != VerdictPlausible {
+		t.Errorf("findings = %+v; want the nit kept as plausible", res.Findings)
+	}
+	if res.Coverage.VerifiersCut != 1 || res.Coverage.Complete() {
+		t.Errorf("coverage = %+v; want one cut verifier and an incomplete review", res.Coverage)
+	}
+	if res.Outcome() == OutcomeApprove {
+		t.Error("a review with a cut verifier should not display approve")
+	}
+}
+
+// cutLLM interrupts its own agent on its first call, before any verdict,
+// as core-agent's context-budget guard does.
+type cutLLM struct{ agent atomic.Pointer[agent.Agent] }
+
+func (*cutLLM) Name() string { return "cut" }
+
+func (c *cutLLM) GenerateContent(ctx context.Context, _ *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
+	return func(yield func(*adkmodel.LLMResponse, error) bool) {
+		c.agent.Load().Interrupt()
+		<-ctx.Done()
+		yield(nil, ctx.Err())
 	}
 }

@@ -296,6 +296,103 @@ twice. The report's total went from 127 to 126.
   - A capped finder's findings are now salvaged from its final text, so
     a cap no longer loses them.
 
+## Prompt experiments (2026-11-28)
+
+**Question:** is the finder's prompt holding surveyor back? Every run so
+far used the "strict" prompt: report only failures you have traced, and
+"few, real findings are worth more than many weak ones". Its finders
+reported little and stopped early.
+
+**Method:**
+- Prompts were tuned on the 14 known-bug PRs, then confirmed on a
+  held-out set they were never tuned against: 19 PRs merged
+  2026-08-03 to 09-18, with 21 known bugs mined the same way
+  ([cases](./replay/heldout-cases.json),
+  [known bugs](./replay/heldout-known-bugs.json)).
+- Unless noted, the finder is Sonnet 5.5 at `high` and the verifier is
+  Sonnet 5.5 at `medium`.
+
+### The verifier works
+
+`replay verify-audit` gave the verifier findings the judge had already
+labelled, drawn from all three earlier runs:
+
+| verifier | false alarms refuted (of 37) | real findings refuted (of 40) | cost for 87 findings |
+|---|---|---|---|
+| Sonnet 5.5 at `medium` | 24 (65%) | 0 | $8.88 |
+| Opus 5.5 at `medium` | 30 (81%) | 0 | $24.44 |
+
+So the verifier rarely refutes in real reviews only because the strict
+finder rarely gives it anything wrong. A finder that reports more can
+rely on the verifier to filter.
+
+### Finder styles
+
+The styles (`--finder-style`):
+- **strict:** the original prompt.
+- **broad:** report every suspected defect with a concrete scenario.
+- **omissions:** broad, plus a completeness check: when the change adds
+  something with siblings (a field, a config key, an option, a loader
+  path), check every place that enumerates them, and check parallel
+  paths.
+- **lenses:** three broad passes, each told to spend its calls on one
+  area: logic and contracts; completeness; concurrency, resources,
+  security and API use.
+
+**Tuning set, 14 PRs**, each style run twice (mean of the two runs):
+
+| | defects found (of 94) | known bugs (of 25) | false alarms | cost per PR |
+|---|---|---|---|---|
+| strict | 24 | 8 | 0.5 | $0.64 |
+| broad | ~37 | ~13 | 1 | $1.04 |
+| omissions | 41 | 13 | 0 | $1.08 |
+| lenses | 55.5 | 15 | 2 | $3.14 |
+| Claude Code `/code-review high` (Opus) | 54 | 14 | 5 | $1.72 |
+
+broad's first run lost #1512 to the context-overflow bug, since fixed.
+
+**Held-out set, 19 PRs**, one run each:
+
+| | defects found (of 63) | known bugs (of 21) | false alarms | cost per PR |
+|---|---|---|---|---|
+| strict | 26 | 7 | 0 | $0.45 |
+| omissions | 36 | 7 | 2 | $0.59 |
+| lenses | **48** | 9 | 1 | $1.87 |
+| omissions, Hydrogen `high` finder | 43 | 9 | 0 | $2.33 |
+| Claude Code `/code-review high` (Opus) | 45 | **11** | 2 | $0.92 |
+
+### What it says
+
+- **The strict prompt was costing surveyor half its defects.** Every
+  other style beat it on both sets, at little extra cost.
+- **lenses holds up.**
+  - On held-out PRs, Sonnet with lenses found more defects than Claude
+    Code on Opus (48 vs 45), with fewer false alarms, at about twice
+    the cost.
+  - It caught fewer known bugs there (9 vs 11). Known-bug counts this
+    small move by a few between runs.
+  - It reports many nits (about 75 per set of PRs), so posting policy
+    should keep nits out of the way.
+- **omissions only partly held up.**
+  - On held-out PRs it found 38% more defects than strict, but caught
+    no more known bugs.
+  - The tuning set's known-bug gain may be partly overfit, and the
+    completeness check alone is not enough.
+- **Some known bugs are caught by every style.** For example #846's
+  pricing field missing from a copy function.
+- **Seven held-out known bugs were caught by nobody.**
+
+### Coverage fix
+
+The context-overflow bug is fixed:
+- **Smaller read caps:** 96KB per file read, 48KB per grep, 16KB per
+  glob or directory listing.
+- **A cut turn no longer discards the review:** findings recorded before
+  the cut are verified, and the review is marked incomplete
+  (`coverage.finder_cut`).
+- **Verified:** #1512's broad finder, which overflowed twice, now
+  completes.
+
 ### Next experiments
 
 Each experiment is a surveyor variant: a reviewer named `surveyor-<name>`
@@ -315,8 +412,9 @@ the full judging cost ($40–55 for 30 PRs). The other way is a fresh
 directory holding only `cases.json` and `known-bugs.json`, which runs
 every reviewer to be compared again as well.
 
-1. **Several finder passes** with the engine's `--also-model`, measured
-   end to end: Opus with Hydrogen `high`, deduplicated, then verified.
+1. **lenses on a stronger or mixed finder** (Opus, or Opus with Hydrogen
+   `high` through `--also-model`), measured end to end against two
+   Claude Code runs.
 2. **The broad prompt with an Opus finder**, where the verifier has
    something to filter.
 3. **CodeRabbit's hosted bot**, replayed through PRs on a scratch repo.

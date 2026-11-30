@@ -389,3 +389,49 @@ func TestJudgePromptIsBlind(t *testing.T) {
 		t.Errorf("judge prompt lacks the finding:\n%s", p)
 	}
 }
+
+// TestAuditSampleKeepsRepos: the same PR number in two repositories is two
+// cases, sampled and keyed apart.
+func TestAuditSampleKeepsRepos(t *testing.T) {
+	var dirs []string
+	for _, repo := range []string{"o/one", "o/two"} {
+		dir := t.TempDir()
+		if err := writeJSON(filepath.Join(dir, "cases.json"), []Case{{Repo: repo, Number: 12, HeadSHA: "h"}}); err != nil {
+			t.Fatal(err)
+		}
+		j := Judged{PR: 12, Judgements: []Judgement{{Reviewer: "surveyor", Label: "real",
+			Finding: review.Finding{File: "a.go", Line: 1, Summary: "same words"}}}}
+		if err := writeJSON(filepath.Join(caseDir(dir, 12), "judge.json"), j); err != nil {
+			t.Fatal(err)
+		}
+		dirs = append(dirs, dir)
+	}
+	items, err := auditSample(dirs, 10, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 2 || items[0].item.Repo == items[1].item.Repo || auditKey(items[0].item) == auditKey(items[1].item) {
+		t.Errorf("items = %+v; want one per repository, keyed apart", items)
+	}
+}
+
+// TestResumeAudit: earlier results are kept only for the same verifier
+// settings, and failed ones are retried.
+func TestResumeAudit(t *testing.T) {
+	done := []AuditItem{
+		{Repo: "o/r", PR: 1, Verdict: "confirmed", Model: "m", Level: "medium"},
+		{Repo: "o/r", PR: 2, Error: "boom", Model: "m", Level: "medium"},
+	}
+	keep, err := resumeAudit(done, "m", "medium")
+	if err != nil || len(keep) != 1 || keep[0].PR != 1 {
+		t.Errorf("same settings: kept %+v, %v; want the successful result", keep, err)
+	}
+	for _, tc := range [][2]string{{"other", "medium"}, {"m", "high"}} {
+		if _, err := resumeAudit(done, tc[0], tc[1]); err == nil {
+			t.Errorf("resuming with %s at %s: want an error", tc[0], tc[1])
+		}
+	}
+	if _, err := resumeAudit([]AuditItem{{PR: 1, Verdict: "confirmed"}}, "m", "medium"); err == nil {
+		t.Error("results without settings: want an error")
+	}
+}

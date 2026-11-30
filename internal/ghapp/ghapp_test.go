@@ -249,3 +249,23 @@ func TestInstallationTokenError(t *testing.T) {
 		t.Errorf("error lacks GitHub's message: %v", err)
 	}
 }
+
+func TestInstallations(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/app/installations" || !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`[{"id":11},{"id":22}]`))
+	}))
+	defer srv.Close()
+	c := &Client{AppID: "1", Key: key, BaseURL: srv.URL}
+	ids, err := c.Installations(context.Background())
+	if err != nil || len(ids) != 2 || ids[0] != 11 || ids[1] != 22 {
+		t.Errorf("Installations = %v, %v", ids, err)
+	}
+}

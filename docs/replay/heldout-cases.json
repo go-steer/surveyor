@@ -1,0 +1,192 @@
+[
+  {
+    "repo": "go-steer/core-agent",
+    "number": 577,
+    "title": "fix(auto-continue): in-lifetime bounded retry + fleet-safe attempt accounting (#575 defect B)",
+    "base_sha": "e7a21dae604bb0ba82b17a0556b0b8f5929ab4cf",
+    "head_sha": "053eeca583dd82cf603669443e7cc271150046ae",
+    "additions": 538,
+    "deletions": 52,
+    "merged_at": "2026-08-03T18:04:04Z"
+  },
+  {
+    "repo": "go-steer/core-agent",
+    "number": 603,
+    "title": "feat(subagents): wire declarative subagents[] into the parent (#599)",
+    "base_sha": "c9cb4222ed102382cf3f28b80ecd665c11e270f3",
+    "head_sha": "4b0245ac4b365028f17866dcc0ed0069902f2ffd",
+    "additions": 617,
+    "deletions": 27,
+    "merged_at": "2026-08-07T16:33:52Z"
+  },
+  {
+    "repo": "go-steer/core-agent",
+    "number": 605,
+    "title": "feat(subagents): inline tools/mcp/skills scoping for declarative subagents (#599)",
+    "base_sha": "3581bfec52adc429d0a7ae18fa6b934b94331f8a",
+    "head_sha": "cb2c6a9c385b440969fd840008c61fe0de03613d",
+    "additions": 830,
+    "deletions": 45,
+    "merged_at": "2026-08-07T17:09:41Z"
+  },
+  {
+    "repo": "go-steer/core-agent",
+    "number": 619,
+    "title": "feat(subagents): per-subagent content root (own AGENTS.md + skills + mcp) (#599)",
+    "base_sha": "3a9d31b85567dac88c0135044c3f2b47e5ea284f",
+    "head_sha": "65ed2f845542d5913e250f9afc86ccda0010f452",
+    "additions": 697,
+    "deletions": 85,
+    "merged_at": "2026-08-10T12:22:43Z"
+  },
+  {
+    "repo": "go-steer/core-agent",
+    "number": 628,
+    "title": "feat(watchdog): --watchdog=enforce halts on runaway tool loops (#623)",
+    "base_sha": "12695548c9b774882ccfd420a574a5766db9bcb1",
+    "head_sha": "83e6446427badfc420dfc5014ef2e97326ae65e0",
+    "additions": 565,
+    "deletions": 19,
+    "merged_at": "2026-08-10T20:43:48Z"
+  },
+  {
+    "repo": "go-steer/core-agent",
+    "number": 667,
+    "title": "fix(background): return the subagent's work on a sync spawn, once",
+    "base_sha": "56826597ee917f97523567d3c0e60032b8c716d5",
+    "head_sha": "26c27d3667d94e3e51c0dafeaae8d8d4607daa3e",
+    "additions": 670,
+    "deletions": 43,
+    "merged_at": "2026-08-12T15:20:59Z"
+  },
+  {
+    "repo": "go-steer/core-agent",
+    "number": 671,
+    "title": "feat(agent): persist guardrail trip-state across a process restart",
+    "base_sha": "254435ef86a3475a9b32c15736797429625fd4a6",
+    "head_sha": "47e30cea8d750f113dbbe6a42764b213c7f6df19",
+    "additions": 1282,
+    "deletions": 108,
+    "merged_at": "2026-08-12T17:03:51Z"
+  },
+  {
+    "repo": "go-steer/core-agent",
+    "number": 718,
+    "title": "fix(usage): bill MCP digest subagents to the calling session (#717)",
+    "base_sha": "6fe844d40c4b796e5f17c13df7374f6dd5fabff7",
+    "head_sha": "100d4c536edf332e4f20e373de19fd0caa1f067d",
+    "additions": 373,
+    "deletions": 17,
+    "merged_at": "2026-08-13T18:22:20Z"
+  },
+  {
+    "repo": "go-steer/core-agent",
+    "number": 719,
+    "title": "fix(watchdog): halt a runaway loop in-turn, not at the turn boundary (#705)",
+    "base_sha": "0cf75c94f14cafcc65cf8311fab714cb86f715d7",
+    "head_sha": "ed2e1c70db47f7f413ec93fd1e1c261e25a0ed98",
+    "additions": 273,
+    "deletions": 17,
+    "merged_at": "2026-08-13T19:10:35Z"
+  },
+  {
+    "repo": "go-steer/core-agent",
+    "number": 721,
+    "title": "fix(cost): enforce the cost ceiling in-turn, not just at turn boundaries (#720)",
+    "base_sha": "6510a65b54ead93b5f2c8c31f478443376203360",
+    "head_sha": "7dd3a112dc9d25253ff1269e01bf89e5d80628b7",
+    "additions": 174,
+    "deletions": 5,
+    "merged_at": "2026-08-13T19:27:34Z"
+  },
+  {
+    "repo": "go-steer/core-agent",
+    "number": 723,
+    "title": "fix(vertexcache): retry a failed Caches.Create on a bounded backoff",
+    "base_sha": "bf4fe29169c4cc1900a04983d55435a5ab2c3c56",
+    "head_sha": "4d443c3f44cff5ae540c6028eabdc097a88ea99a",
+    "additions": 771,
+    "deletions": 58,
+    "merged_at": "2026-08-13T19:55:32Z"
+  },
+  {
+    "repo": "go-steer/core-agent",
+    "number": 793,
+    "title": "feat(agent): park the loop on interrupt instead of cancelling and carrying on",
+    "base_sha": "925030c76678df0b0808510d63e476b58d182bf3",
+    "head_sha": "44ad239ccc7539f49b9d7a9cd4cadc895fb2369f",
+    "additions": 1575,
+    "deletions": 15,
+    "merged_at": "2026-08-19T09:12:16Z"
+  },
+  {
+    "repo": "go-steer/core-agent",
+    "number": 794,
+    "title": "feat(attach): pause/resume over HTTP, and /interrupt that actually holds the loop",
+    "base_sha": "6c2c5c85b21b5b00c6044b94c350127eac42fe46",
+    "head_sha": "2250abb31c314921a8668c6172bfdec8af4275a7",
+    "additions": 1586,
+    "deletions": 53,
+    "merged_at": "2026-08-19T09:25:21Z"
+  },
+  {
+    "repo": "go-steer/core-agent",
+    "number": 838,
+    "title": "feat(tools): digest the survey-shaped built-ins, not just MCP",
+    "base_sha": "9fd902a5750731f40339c59a678df871354d98de",
+    "head_sha": "1f474da0dfd639ff953ad9bb10beebf91affd05b",
+    "additions": 755,
+    "deletions": 2,
+    "merged_at": "2026-08-20T12:46:21Z"
+  },
+  {
+    "repo": "go-steer/core-agent",
+    "number": 846,
+    "title": "feat(pricing): price 1-hour cache writes and ship the 1h prompt-cache TTL",
+    "base_sha": "3de4134c01d5992c3bacae167f0509001be83f8b",
+    "head_sha": "0c616e9ed767c68661282d02c0fdc0bd10be4e5c",
+    "additions": 1567,
+    "deletions": 217,
+    "merged_at": "2026-08-20T16:19:16Z"
+  },
+  {
+    "repo": "go-steer/core-agent",
+    "number": 914,
+    "title": "feat(watchdog): trip on tools that report their own no-op (#907)",
+    "base_sha": "a0b282dc725b5987b610470ed92fe210590bdbb8",
+    "head_sha": "1b4bab0a6462950394da37a9dc3ccc3a1ac41554",
+    "additions": 817,
+    "deletions": 38,
+    "merged_at": "2026-09-03T13:32:15Z"
+  },
+  {
+    "repo": "go-steer/core-agent",
+    "number": 1037,
+    "title": "feat(models): retry a Vertex 429 once, and prove Anthropic already does",
+    "base_sha": "a7ea0e853d7f7c376d21c3a091bd3812ab851ad5",
+    "head_sha": "5c62a2090fa6e75b89a1d490a6a75686efc609ab",
+    "additions": 1291,
+    "deletions": 5,
+    "merged_at": "2026-09-12T22:14:31Z"
+  },
+  {
+    "repo": "go-steer/core-agent",
+    "number": 1085,
+    "title": "fix(permissions): the gate ends a turn the operator already answered (#1081)",
+    "base_sha": "56351d5536d64f6b5f1b1211026c5c0b4c20ba39",
+    "head_sha": "aa7e203962765486fd10b6154ceef902b0c5e668",
+    "additions": 978,
+    "deletions": 5,
+    "merged_at": "2026-09-15T16:06:41Z"
+  },
+  {
+    "repo": "go-steer/core-agent",
+    "number": 1120,
+    "title": "feat(watchdog): the signal with no evasion, and the corpus to size it (#655)",
+    "base_sha": "bdce5b1ed63ef4326bf71db253a4a6e786e86e91",
+    "head_sha": "dc72ea62dbcfdac32a48980ebf484654cfedfbef",
+    "additions": 1534,
+    "deletions": 18,
+    "merged_at": "2026-09-18T02:17:07Z"
+  }
+]

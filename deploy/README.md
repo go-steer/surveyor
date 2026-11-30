@@ -1,0 +1,46 @@
+# Deploying surveyor serve
+
+Setup of the App and the Google Cloud resources is in
+[docs/surveyor-app.md](../docs/surveyor-app.md). With those in place:
+
+```sh
+P=go-steer-drydock R=us-central1 TAG=$(git rev-parse --short HEAD)
+IMAGE=$R-docker.pkg.dev/$P/surveyor/surveyor:$TAG
+
+# Build and push with Cloud Build, or, if Cloud Build is unavailable to
+# your account, build locally and push with a throwaway Docker config:
+gcloud builds submit --project $P --region $R --tag $IMAGE .
+#   docker build -t $IMAGE . && export DOCKER_CONFIG=$(mktemp -d)
+#   gcloud auth print-access-token | docker login -u oauth2accesstoken --password-stdin https://$R-docker.pkg.dev
+#   docker push $IMAGE && rm -rf "$DOCKER_CONFIG"
+
+# The webhook needs HTTPS. The Ingress uses a reserved global IP and a
+# Google-managed certificate. Without a domain of our own, HOSTNAME is the
+# IP's sslip.io name (it resolves to the IP).
+gcloud compute addresses create surveyor-ip --global --project $P
+IP=$(gcloud compute addresses describe surveyor-ip --global --project $P --format='value(address)')
+HOSTNAME=${IP//./-}.sslip.io
+
+gcloud container clusters get-credentials surveyor --project $P --region $R
+render() { sed -e "s|IMAGE|$IMAGE|" -e "s|HOSTNAME|$HOSTNAME|" deploy/surveyor.yaml; }
+
+# First deployment only: GKE does not support disabling HTTP on an Ingress
+# with a Google-managed certificate until its load balancer is programmed,
+# so the first apply leaves HTTP on.
+render | sed '/kubernetes.io\/ingress.allow-http/d' | kubectl apply -f -
+kubectl -n surveyor get managedcertificate surveyor -w   # wait for Active
+
+# Then, and on every later deployment, apply the manifest as is (HTTP off):
+render | kubectl apply -f -
+```
+
+The certificate takes 15 to 60 minutes to provision. Then
+`https://$HOSTNAME/healthz` answers `ok`, and `https://$HOSTNAME/webhook` is
+the App's webhook URL (docs/surveyor-app.md step 6).
+
+Review state is in memory. A redeploy or restart interrupts running reviews:
+their `surveyor` check ends as cancelled, "Interrupted"; re-run it from the
+pull request's Checks tab to review that commit.
+
+`SURVEYOR_AUTHORS` is empty, so every author's PRs are reviewed. A
+comma-separated list of logins limits reviews to those authors.
