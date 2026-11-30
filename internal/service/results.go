@@ -42,13 +42,19 @@ type Record struct {
 	Mode    string         `json:"mode"`
 	Outcome review.Outcome `json:"outcome"`
 	// Route is the lane the review ran in, when the service routes.
-	Route      *route.Decision `json:"route,omitempty"`
-	Result     *review.Result  `json:"result,omitempty"`
-	Error      string          `json:"error,omitempty"`
-	ReviewedAt time.Time       `json:"reviewed_at"`
+	Route *route.Decision `json:"route,omitempty"`
+	// Kind is full, incremental or final; Since is the earlier head an
+	// incremental review started from.
+	Kind       string         `json:"kind,omitempty"`
+	Since      string         `json:"since,omitempty"`
+	Result     *review.Result `json:"result,omitempty"`
+	Error      string         `json:"error,omitempty"`
+	ReviewedAt time.Time      `json:"reviewed_at"`
 }
 
-// Store writes records to a GCS bucket as owner/name/<number>/<head>.json.
+// Store writes records to a GCS bucket as owner/name/<number>/<head>.json,
+// or <head>.final.json for a final review, which reviews a head that
+// already has a record of its own.
 type Store struct {
 	bucket  string
 	tokens  oauth2.TokenSource // nil: Application Default Credentials
@@ -57,6 +63,9 @@ type Store struct {
 }
 
 func (s *Store) objectName(r Record) string {
+	if r.Kind == KindFinal {
+		return fmt.Sprintf("%s/%d/%s.final.json", r.Repo, r.Number, r.HeadSHA)
+	}
 	return fmt.Sprintf("%s/%d/%s.json", r.Repo, r.Number, r.HeadSHA)
 }
 

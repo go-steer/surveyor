@@ -53,6 +53,9 @@ func serve(ctx context.Context, args []string, stderr io.Writer) int {
 	verifyModel := fs.String("verify-model", envOr("SURVEYOR_VERIFY_MODEL", "claude-sonnet-5-5"), "verifier model, all lanes")
 	authors := fs.String("authors", os.Getenv("SURVEYOR_AUTHORS"), "comma-separated logins to review (empty: everyone)")
 	workers := fs.Int("workers", envInt("SURVEYOR_WORKERS", 2), "reviews at once")
+	appSlug := fs.String("app-slug", envOr("SURVEYOR_APP_SLUG", "go-steer-surveyor"), "the App's login without [bot], to find its earlier reviews for incremental re-reviews (empty: review every head in full)")
+	settle := fs.Duration("settle", envDuration("SURVEYOR_SETTLE", 4*time.Minute), "how long a push's review waits for further pushes")
+	quiet := fs.Duration("quiet-after", envDuration("SURVEYOR_QUIET_AFTER", 30*time.Minute), "how long a pull request stays unchanged after an incremental review before its final review (negative: none)")
 	modCache := fs.String("modcache", envOr("SURVEYOR_MODCACHE", ""), "writable Go module cache for dependency source (empty: none)")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -101,19 +104,21 @@ func serve(ctx context.Context, args []string, stderr io.Writer) int {
 		ModCache: *modCache,
 		Store:    service.NewStore(*bucket),
 		Authors:  allowed,
+		AppSlug:  *appSlug,
 		Log:      log,
 	}
 	srv := &service.Server{WebhookSecret: []byte(strings.TrimSpace(string(hook))), Run: rv.Run, Record: rv.Store.PutActivity,
-		Workers: *workers, Log: log}
+		Workers: *workers, Settle: *settle, Log: log}
 	hs := &http.Server{Addr: *addr, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout: time.Minute, WriteTimeout: time.Minute, IdleTimeout: 2 * time.Minute,
 		BaseContext: func(net.Listener) context.Context { return ctx }}
-	log.Info("surveyor serve listening", "addr", *addr, "app_id", *appID, "mode", "shadow", "lanes", *lanesSpec, "verify_model", *verifyModel, "authors", *authors)
+	log.Info("surveyor serve listening", "addr", *addr, "app_id", *appID, "mode", "shadow", "lanes", *lanesSpec, "verify_model", *verifyModel, "authors", *authors,
+		"app_slug", *appSlug, "settle", settle.String(), "quiet_after", quiet.String())
 	served := make(chan error, 1)
 	go func() { served <- hs.ListenAndServe() }()
 	// The reconciler queues reviews for heads a missed webhook or a restart
 	// left without a surveyor check; it stops with ctx.
-	go (&service.Reconciler{Reviewer: rv, Server: srv, Log: log}).Run(ctx)
+	go (&service.Reconciler{Reviewer: rv, Server: srv, QuietAfter: *quiet, Log: log}).Run(ctx)
 	select {
 	case err := <-served:
 		return fail(stderr, err)
@@ -163,6 +168,13 @@ func openLanes(ctx context.Context, models *vertex.Models, spec string) (map[str
 // shutdownBudget is the time serve takes to stop, under the manifest's
 // terminationGracePeriodSeconds (60).
 const shutdownBudget = 45 * time.Second
+
+func envDuration(key string, def time.Duration) time.Duration {
+	if v, err := time.ParseDuration(os.Getenv(key)); err == nil {
+		return v
+	}
+	return def
+}
 
 func envInt(key string, def int) int {
 	if v, err := strconv.Atoi(os.Getenv(key)); err == nil {

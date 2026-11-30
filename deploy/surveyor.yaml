@@ -52,6 +52,10 @@ spec:
             # Finder passes per lane: empty uses route.DefaultLanes (docs/surveyor-app.md, "Routing").
             - {name: SURVEYOR_LANES, value: ""}
             - {name: SURVEYOR_VERIFY_MODEL, value: claude-sonnet-5-5}
+            # Re-reviews (docs/surveyor-app.md, "Re-reviews").
+            - {name: SURVEYOR_APP_SLUG, value: go-steer-surveyor}
+            - {name: SURVEYOR_SETTLE, value: 4m}
+            - {name: SURVEYOR_QUIET_AFTER, value: 30m}
             - {name: SURVEYOR_WORKERS, value: "2"}
             - {name: SURVEYOR_MODCACHE, value: /cache/gomod}
             # Empty reviews everyone; a comma-separated list limits reviews to those authors.

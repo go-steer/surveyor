@@ -75,7 +75,7 @@ func prPayload(action string, draft bool) []byte {
 func TestParseEvent(t *testing.T) {
 	j, err := parseEvent("pull_request", prPayload("synchronize", false))
 	if err != nil || j == nil || *j != (Job{InstallationID: 42, Repo: "go-steer/core-agent", Number: 7, HeadSHA: "abc123", Author: "Gari",
-		UpdatedAt: time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)}) {
+		UpdatedAt: time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC), Settle: true}) {
 		t.Errorf("synchronize: job %+v, err %v", j, err)
 	}
 	for _, tc := range []struct {
@@ -90,7 +90,10 @@ func TestParseEvent(t *testing.T) {
 		return []byte(`{"action":"labeled","label":{"name":"` + label + `"},"pull_request":{"number":7,"state":"` + state +
 			`","head":{"sha":"abc123"},"user":{"login":"Gari"}},"repository":{"full_name":"o/r"},"installation":{"id":42}}`)
 	}
-	if j, err := parseEvent("pull_request", labeled("Review:Deep", "open")); err != nil || j == nil || j.HeadSHA != "abc123" {
+	if j, err := parseEvent("pull_request", prPayload("ready_for_review", false)); err != nil || j == nil || j.Settle || j.Kind != "" {
+		t.Errorf("ready_for_review should start at once, incrementally if it can: %+v, %v", j, err)
+	}
+	if j, err := parseEvent("pull_request", labeled("Review:Deep", "open")); err != nil || j == nil || j.HeadSHA != "abc123" || j.Kind != KindFull || j.Settle {
 		t.Errorf("adding review:deep should re-review the head: %+v, %v", j, err)
 	}
 	for _, tc := range [][2]string{{"bug", "open"}, {"review:deep", "closed"}} {
@@ -99,7 +102,7 @@ func TestParseEvent(t *testing.T) {
 		}
 	}
 	rerun := []byte(`{"action":"rerequested","check_run":{"name":"surveyor","head_sha":"def456","pull_requests":[{"number":9}]},"repository":{"full_name":"o/r"},"installation":{"id":1}}`)
-	if j, _ := parseEvent("check_run", rerun); j == nil || j.Number != 9 || j.HeadSHA != "def456" {
+	if j, _ := parseEvent("check_run", rerun); j == nil || j.Number != 9 || j.HeadSHA != "def456" || j.Kind != KindFull || j.Settle {
 		t.Errorf("check_run rerequested: %+v", j)
 	}
 	fork := []byte(`{"action":"rerequested","check_run":{"name":"surveyor","head_sha":"def456","external_id":"11","pull_requests":[]},"repository":{"full_name":"o/r"},"installation":{"id":1}}`)
@@ -269,7 +272,7 @@ func TestBuildReview(t *testing.T) {
 		{File: "a.go", Line: 1, Severity: review.SeverityNit, Summary: "a nit"},
 		{File: "c.go", Line: 3, Severity: review.SeverityPreExisting, Summary: "old bug"},
 	}}
-	body, comments := buildReview(res, diff, nil)
+	body, comments := buildReview(res, diff, reviewMeta{})
 	if len(comments) != 1 || comments[0].Path != "a.go" || comments[0].Line != 2 || comments[0].Side != "RIGHT" || !strings.Contains(comments[0].Body, "inline one") {
 		t.Errorf("comments = %+v; want only the in-diff blocking finding", comments)
 	}
@@ -281,13 +284,13 @@ func TestBuildReview(t *testing.T) {
 	if strings.Contains(body, "inline one") {
 		t.Error("an inline finding should not repeat in the body")
 	}
-	out := checkSummary(&review.Result{Coverage: review.Coverage{DiffTruncated: true}}, nil)
+	out := checkSummary(&review.Result{Coverage: review.Coverage{DiffTruncated: true}}, reviewMeta{})
 	if out.Title != "Review incomplete: needs a human review" || !strings.Contains(out.Summary, "over the prompt cap") || strings.Contains(out.Summary, "Lane") {
 		t.Errorf("check output = %+v", out)
 	}
 	lane := &route.Decision{Lane: route.Deep, Reasons: []string{"label review:deep"}}
-	body, _ = buildReview(res, diff, lane)
-	out = checkSummary(res, lane)
+	body, _ = buildReview(res, diff, reviewMeta{Lane: lane})
+	out = checkSummary(res, reviewMeta{Lane: lane})
 	for _, s := range []string{body, out.Summary} {
 		if !strings.Contains(s, "Lane: deep (label review:deep)") {
 			t.Errorf("the lane should be named:\n%s", s)
@@ -382,6 +385,10 @@ func TestStorePut(t *testing.T) {
 	}
 	if gotPath != "/upload/storage/v1/b/b/o" || !strings.Contains(gotQuery, "name=go-steer%2Fcore-agent%2F7%2Fabc.json") || gotAuth != "Bearer gcs" {
 		t.Errorf("upload = %s?%s auth %q", gotPath, gotQuery, gotAuth)
+	}
+	rec.Kind = KindFinal
+	if err := s.put(context.Background(), rec); err != nil || !strings.Contains(gotQuery, "name=go-steer%2Fcore-agent%2F7%2Fabc.final.json") {
+		t.Errorf("final review upload = %s, %v; want its own object", gotQuery, err)
 	}
 	if gotBody.Number != 7 || gotBody.Outcome != review.OutcomeApprove {
 		t.Errorf("body = %+v", gotBody)
@@ -585,7 +592,7 @@ func TestPublishRefreshesToken(t *testing.T) {
 		tokens: map[int64]ghapp.Token{42: {Value: "stale", ExpiresAt: time.Now().Add(5 * time.Minute)}}}
 	diff := "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1 +1,2 @@\n x\n+y\n"
 	res := &review.Result{Findings: []review.Finding{{File: "a.go", Line: 2, Severity: review.SeverityImportant, Verdict: review.VerdictConfirmed, Summary: "s"}}}
-	if err := rv.publish(context.Background(), slog.Default(), Job{InstallationID: 42, Repo: "o/r", Number: 7, HeadSHA: "abc"}, 99, res, diff, nil); err != nil {
+	if err := rv.publish(context.Background(), slog.Default(), Job{InstallationID: 42, Repo: "o/r", Number: 7, HeadSHA: "abc"}, 99, res, diff, reviewMeta{}); err != nil {
 		t.Fatal(err)
 	}
 	if len(auths) != 2 || auths[0] != "Bearer fresh" || auths[1] != "Bearer fresh" {
@@ -596,7 +603,7 @@ func TestPublishRefreshesToken(t *testing.T) {
 func TestBuildReviewClean(t *testing.T) {
 	res := &review.Result{Refuted: []review.Finding{{Summary: "x"}}, Duration: 25 * time.Second}
 	res.Usage.CostUSD = 0.19
-	body, comments := buildReview(res, "", nil)
+	body, comments := buildReview(res, "", reviewMeta{})
 	if len(comments) != 0 {
 		t.Errorf("comments = %+v, want none", comments)
 	}

@@ -53,6 +53,13 @@ type Job struct {
 	// UpdatedAt is the pull request's updated_at in the delivery, which
 	// orders deliveries however late they arrive. Zero for a check re-run.
 	UpdatedAt time.Time
+	// Kind is "" to review incrementally when an earlier review allows,
+	// KindFull to review the whole change (a check re-run, the deep
+	// label), or KindFinal (the reconciler, for a quiet pull request).
+	Kind string
+	// Settle waits Server.Settle before starting, so a burst of pushes
+	// gets one review: set for pushes, not for explicit requests.
+	Settle bool
 }
 
 // Key identifies the pull request; a newer job for the same key replaces
@@ -107,6 +114,10 @@ type checkRunEvent struct {
 // review".
 var reviewActions = map[string]bool{"opened": true, "synchronize": true, "reopened": true, "ready_for_review": true}
 
+// settleActions are pushes, which often come in bursts; marking a pull
+// request ready for review is a request, and starts at once.
+var settleActions = map[string]bool{"opened": true, "synchronize": true, "reopened": true}
+
 // reviewLabels re-review the head when added: they change the lane.
 var reviewLabels = map[string]bool{route.DeepLabel: true}
 
@@ -123,8 +134,15 @@ func parseEvent(event string, body []byte) (*Job, error) {
 		if (!reviewActions[e.Action] && !relabel) || e.PullRequest.Draft || e.PullRequest.State == "closed" {
 			return nil, nil
 		}
-		return &Job{InstallationID: e.Installation.ID, Repo: e.Repository.FullName, Number: e.PullRequest.Number,
-			HeadSHA: e.PullRequest.Head.SHA, Author: e.PullRequest.User.Login, UpdatedAt: e.PullRequest.UpdatedAt}, nil
+		j := &Job{InstallationID: e.Installation.ID, Repo: e.Repository.FullName, Number: e.PullRequest.Number,
+			HeadSHA: e.PullRequest.Head.SHA, Author: e.PullRequest.User.Login, UpdatedAt: e.PullRequest.UpdatedAt}
+		switch {
+		case relabel:
+			j.Kind = KindFull // asking for a deep review asks for the whole change
+		case settleActions[e.Action]:
+			j.Settle = true
+		}
+		return j, nil
 	case "check_run":
 		var e checkRunEvent
 		if err := json.Unmarshal(body, &e); err != nil {
@@ -144,8 +162,9 @@ func parseEvent(event string, body []byte) (*Job, error) {
 		if number <= 0 {
 			return nil, nil
 		}
+		// Re-running the check asks for a fresh look at the whole change.
 		return &Job{InstallationID: e.Installation.ID, Repo: e.Repository.FullName,
-			Number: number, HeadSHA: e.CheckRun.HeadSHA}, nil
+			Number: number, HeadSHA: e.CheckRun.HeadSHA, Kind: KindFull}, nil
 	}
 	return nil, nil
 }

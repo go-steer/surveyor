@@ -16,11 +16,13 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
+	"sync"
 	"time"
 )
 
@@ -32,6 +34,10 @@ import (
 // installation's open, ready pull requests and queues a review for any
 // whose head has no `surveyor` check, a check stuck in progress, or a
 // check cancelled by a restart. It never interrupts a review in progress.
+//
+// It also queues the final review: once a pull request whose latest
+// review was incremental has gone quiet (no new head for QuietAfter), one
+// fresh full review of the whole change, which posts no check.
 
 // Reconciler finds pull request heads that need a review.
 type Reconciler struct {
@@ -42,9 +48,18 @@ type Reconciler struct {
 	// StaleAfter is how long a check may stay in progress before it is
 	// taken to be lost. It must exceed Server.ReviewTimeout. Default 45m.
 	StaleAfter time.Duration
+	// QuietAfter is how long the head of a pull request whose latest
+	// review was incremental must stay unchanged before its final review.
+	// Default 30m; negative turns final reviews off.
+	QuietAfter time.Duration
 	Log        *slog.Logger
 	// Now defaults to time.Now; tests override it.
 	Now func() time.Time
+
+	mu sync.Mutex
+	// finals are the heads a final review was queued for, so a failed one
+	// isn't retried every pass.
+	finals map[string]bool
 }
 
 // Run passes immediately and then every Interval until ctx ends.
@@ -77,47 +92,80 @@ func (rc *Reconciler) log() *slog.Logger {
 }
 
 // Pass checks every open pull request once and returns how many reviews
-// it queued.
+// it queued. A failure on one installation, repository or pull request
+// doesn't stop the others: they are still checked, and the failures are
+// returned together.
 func (rc *Reconciler) Pass(ctx context.Context) (int, error) {
 	installs, err := rc.Reviewer.App.Installations(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("listing installations: %w", err)
 	}
 	queued := 0
+	var errs []error
 	for _, inst := range installs {
+		if ctx.Err() != nil {
+			return queued, ctx.Err()
+		}
 		g, err := rc.Reviewer.client(ctx, inst)
 		if err != nil {
-			return queued, err
+			errs = append(errs, fmt.Errorf("installation %d: %w", inst, err))
+			continue
 		}
 		repos, err := g.installationRepos(ctx)
 		if err != nil {
-			return queued, err
+			errs = append(errs, fmt.Errorf("installation %d: listing repositories: %w", inst, err))
+			continue
 		}
 		for _, repo := range repos {
+			if ctx.Err() != nil {
+				return queued, ctx.Err()
+			}
 			prs, err := g.openPRs(ctx, repo)
 			if err != nil {
-				return queued, err
+				errs = append(errs, fmt.Errorf("%s: listing pull requests: %w", repo, err))
+				continue
 			}
 			for _, pr := range prs {
 				if pr.Draft {
 					continue
 				}
-				runs, err := g.checkRuns(ctx, repo, pr.Head.SHA, rc.Reviewer.App.AppID)
+				q, err := rc.reconcilePR(ctx, g, inst, repo, pr)
 				if err != nil {
-					return queued, err
+					errs = append(errs, fmt.Errorf("%s#%d: %w", repo, pr.Number, err))
+					continue
 				}
-				if why := rc.needsReview(runs); why != "" {
-					j := Job{InstallationID: inst, Repo: repo, Number: pr.Number, HeadSHA: pr.Head.SHA,
-						Author: pr.User.Login, UpdatedAt: pr.UpdatedAt}
-					if rc.Server.EnqueueIfIdle(j) {
-						rc.log().Info("reconcile queued a review", "repo", repo, "pr", pr.Number, "head", short(pr.Head.SHA), "why", why)
-						queued++
-					}
-				}
+				queued += q
 			}
 		}
 	}
-	return queued, nil
+	return queued, errors.Join(errs...)
+}
+
+// reconcilePR queues a review for one pull request if it needs one, and
+// reports how many it queued (0 or 1).
+func (rc *Reconciler) reconcilePR(ctx context.Context, g *gh, inst int64, repo string, pr openPR) (int, error) {
+	runs, err := g.checkRuns(ctx, repo, pr.Head.SHA, rc.Reviewer.App.AppID)
+	if err != nil {
+		return 0, err
+	}
+	j := Job{InstallationID: inst, Repo: repo, Number: pr.Number, HeadSHA: pr.Head.SHA,
+		Author: pr.User.Login, UpdatedAt: pr.UpdatedAt}
+	why := rc.needsReview(runs)
+	if why == "" && rc.quietAfterIncremental(runs) && rc.claimFinal(repo, pr.Number, pr.Head.SHA) {
+		done, err := rc.hasFinal(ctx, g, repo, pr.Number, pr.Head.SHA)
+		if err != nil {
+			rc.releaseFinal(repo, pr.Number, pr.Head.SHA) // decide again next pass
+			return 0, err
+		}
+		if !done {
+			why, j.Kind = "quiet after incremental reviews: final review", KindFinal
+		}
+	}
+	if why != "" && rc.Server.EnqueueIfIdle(j) {
+		rc.log().Info("reconcile queued a review", "repo", repo, "pr", pr.Number, "head", short(pr.Head.SHA), "why", why)
+		return 1, nil
+	}
+	return 0, nil
 }
 
 // needsReview says why a head's `surveyor` check runs call for a review,
@@ -126,12 +174,7 @@ func (rc *Reconciler) needsReview(runs []checkRun) string {
 	if len(runs) == 0 {
 		return "no surveyor check"
 	}
-	latest := runs[0]
-	for _, r := range runs[1:] {
-		if r.StartedAt.After(latest.StartedAt) {
-			latest = r
-		}
-	}
+	latest := latestRun(runs)
 	now := time.Now
 	if rc.Now != nil {
 		now = rc.Now
@@ -164,9 +207,80 @@ type openPR struct {
 }
 
 type checkRun struct {
-	Status     string    `json:"status"`
-	Conclusion string    `json:"conclusion"`
-	StartedAt  time.Time `json:"started_at"`
+	Status      string    `json:"status"`
+	Conclusion  string    `json:"conclusion"`
+	StartedAt   time.Time `json:"started_at"`
+	CompletedAt time.Time `json:"completed_at"`
+	Output      struct {
+		Summary string `json:"summary"`
+	} `json:"output"`
+}
+
+func latestRun(runs []checkRun) checkRun {
+	latest := runs[0]
+	for _, r := range runs[1:] {
+		if r.StartedAt.After(latest.StartedAt) {
+			latest = r
+		}
+	}
+	return latest
+}
+
+// quietAfterIncremental reports whether the head's latest check is a
+// complete incremental review that finished at least QuietAfter ago.
+func (rc *Reconciler) quietAfterIncremental(runs []checkRun) bool {
+	if rc.QuietAfter < 0 || len(runs) == 0 {
+		return false
+	}
+	quiet := rc.QuietAfter
+	if quiet == 0 {
+		quiet = 30 * time.Minute
+	}
+	now := time.Now
+	if rc.Now != nil {
+		now = rc.Now
+	}
+	l := latestRun(runs)
+	kind, ok := parseMarker(l.Output.Summary)
+	return ok && kind == KindIncremental && l.Status == "completed" && l.Conclusion == "neutral" &&
+		now().Sub(l.CompletedAt) >= quiet
+}
+
+// claimFinal records that this head's final review is being decided, and
+// reports whether it was the first time.
+func (rc *Reconciler) claimFinal(repo string, number int, head string) bool {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	if rc.finals == nil {
+		rc.finals = map[string]bool{}
+	}
+	k := fmt.Sprintf("%s#%d@%s", repo, number, head)
+	if rc.finals[k] {
+		return false
+	}
+	rc.finals[k] = true
+	return true
+}
+
+func (rc *Reconciler) releaseFinal(repo string, number int, head string) {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	delete(rc.finals, fmt.Sprintf("%s#%d@%s", repo, number, head))
+}
+
+// hasFinal reports whether surveyor already posted a final review of head
+// (before a restart, say).
+func (rc *Reconciler) hasFinal(ctx context.Context, g *gh, repo string, number int, head string) (bool, error) {
+	reviews, err := g.appReviews(ctx, repo, number, rc.Reviewer.AppSlug)
+	if err != nil {
+		return false, err
+	}
+	for _, r := range reviews {
+		if r.Kind == KindFinal && r.CommitID == head {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // installationRepos lists the repositories (owner/name) the installation

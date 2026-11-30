@@ -165,6 +165,34 @@ func (c *Client) get(ctx context.Context, path, accept string) ([]byte, error) {
 	return body, nil
 }
 
+// Compare returns how head relates to base ("ahead", "behind",
+// "diverged" or "identical") and, when head is ahead, the diff
+// base...head. A force-push or rebase leaves an earlier head diverged.
+func (c *Client) Compare(ctx context.Context, repo, base, head string) (status, diff string, err error) {
+	if !repoName.MatchString(repo) {
+		return "", "", fmt.Errorf("source: %q is not owner/name", repo)
+	}
+	if !shaRE.MatchString(base) || !shaRE.MatchString(head) {
+		return "", "", fmt.Errorf("source: compare %q...%q: not commit SHAs", base, head)
+	}
+	path := fmt.Sprintf("/repos/%s/compare/%s...%s", repo, base, head)
+	raw, err := c.get(ctx, path+"?per_page=1", "application/vnd.github+json")
+	if err != nil {
+		return "", "", err
+	}
+	var meta struct {
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return "", "", fmt.Errorf("source: decode %s: %w", path, err)
+	}
+	if meta.Status != "ahead" {
+		return meta.Status, "", nil
+	}
+	d, err := c.get(ctx, path, "application/vnd.github.diff")
+	return meta.Status, string(d), err
+}
+
 // HTTPError is a GitHub API response other than 200 OK.
 type HTTPError struct {
 	Path   string

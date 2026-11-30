@@ -216,8 +216,13 @@ func auditSample(dirs []string, nReal, nNit int) ([]auditSource, error) {
 		}
 		for _, c := range cases {
 			var j Judged
-			if readJSON(filepath.Join(caseDir(dir, c.Number), "judge.json"), &j) != nil {
+			// A case not judged yet is skipped; a damaged result is an error,
+			// not a silent gap in the audit.
+			jp := filepath.Join(caseDir(dir, c.Number), "judge.json")
+			if err := readJSON(jp, &j); errors.Is(err, os.ErrNotExist) {
 				continue
+			} else if err != nil {
+				return nil, fmt.Errorf("%s: %w", jp, err)
 			}
 			for _, x := range j.Judgements {
 				if x.Refuted || x.Label == "" {
