@@ -52,6 +52,10 @@ type Reviewer struct {
 	// RetryDelays are the waits before each retry of a failed review; nil
 	// means two retries, after 30 seconds and 2 minutes.
 	RetryDelays []time.Duration
+	// AppSlug is the App's login without "[bot]" (go-steer-surveyor). It
+	// finds surveyor's earlier reviews for incremental re-reviews; empty
+	// reviews every head in full.
+	AppSlug string
 	// GitHubAPI overrides https://api.github.com (tests).
 	GitHubAPI string
 	Log       *slog.Logger
@@ -114,9 +118,13 @@ func (r *Reviewer) Run(ctx context.Context, j Job) (err error) {
 		j.Author = author
 	}
 
-	checkID, err := g.startCheck(ctx, j.Repo, j.Number, j.HeadSHA)
-	if err != nil {
-		return err
+	// A final review posts no check run (checkID 0): it must not hold up a
+	// pull request that is ready to merge.
+	var checkID int64
+	if j.Kind != KindFinal {
+		if checkID, err = g.startCheck(ctx, j.Repo, j.Number, j.HeadSHA); err != nil {
+			return err
+		}
 	}
 	rec := Record{Repo: j.Repo, Number: j.Number, HeadSHA: j.HeadSHA, Author: j.Author, Mode: "shadow"}
 	defer func() {
@@ -135,7 +143,9 @@ func (r *Reviewer) Run(ctx context.Context, j Job) (err error) {
 			// Report the cancellation itself, not whatever it interrupted
 			// (a killed git fetch surfaces as "signal: killed").
 			err = context.Canceled
-			_ = g.finishCheck(fin, j.Repo, checkID, "cancelled", cancelledOutput(ctx))
+			if checkID != 0 {
+				r.finishCheckReliably(fin, log, g, j.Repo, checkID, "cancelled", cancelledOutput(ctx))
+			}
 			return
 		case err != nil:
 			if errors.Is(context.Cause(ctx), errTimedOut) {
@@ -144,8 +154,10 @@ func (r *Reviewer) Run(ctx context.Context, j Job) (err error) {
 			rec.Error = err.Error()
 			// A review that didn't happen must not count as one: the
 			// check is required, so it fails until someone re-runs it.
-			_ = g.finishCheck(fin, j.Repo, checkID, "failure", checkOutput{Title: "Review failed: re-run this check",
-				Summary: "surveyor could not finish this review: " + err.Error() + "\n\nRe-run this check to try again."})
+			if checkID != 0 {
+				r.finishCheckReliably(fin, log, g, j.Repo, checkID, "failure", checkOutput{Title: "Review failed: re-run this check",
+					Summary: "surveyor could not finish this review: " + err.Error() + "\n\nRe-run this check to try again."})
+			}
 		}
 		if perr := r.Store.put(fin, rec); perr != nil {
 			log.Error("results upload failed", "err", perr)
@@ -153,76 +165,178 @@ func (r *Reviewer) Run(ctx context.Context, j Job) (err error) {
 	}()
 
 	var (
-		res  *review.Result
-		p    review.PullRequest
-		lane *route.Decision
+		res *review.Result
+		p   review.PullRequest
+		m   reviewMeta
 	)
 	delays := r.retryDelays()
 	err = retry(ctx, delays, func() error {
 		var aerr error
-		res, p, lane, aerr = r.attempt(ctx, log, j)
+		res, p, m, aerr = r.attempt(ctx, log, j)
 		return aerr
 	}, func(attempt int, aerr error) {
 		// The check stays in progress across attempts, so a transient
 		// failure (a model rate limit, a GitHub hiccup) never shows as a
 		// failed review.
 		log.Warn("review attempt failed; retrying", "repo", j.Repo, "pr", j.Number, "attempt", attempt, "err", aerr)
-		if pg, perr := r.client(ctx, j.InstallationID); perr == nil {
+		if pg, perr := r.client(ctx, j.InstallationID); perr == nil && checkID != 0 {
 			_ = pg.progressCheck(ctx, j.Repo, checkID, checkOutput{
 				Title:   fmt.Sprintf("Retrying (attempt %d of %d)", attempt+1, len(delays)+1),
 				Summary: "The previous attempt failed: " + aerr.Error()})
 		}
 	})
-	rec.Route = lane // a failed review keeps its lane too
+	// A failed review keeps its lane and kind too.
+	rec.Route, rec.Kind, rec.Since = m.Lane, m.Kind, m.Since
 	if err != nil {
 		return err
 	}
 	rec.Result, rec.Outcome = res, res.Outcome()
-	return r.publish(ctx, log, j, checkID, res, p.Diff, lane)
+	return r.publish(ctx, log, j, checkID, res, p.Diff, m)
 }
 
-// attempt fetches, routes, checks out and reviews the job's head once. The
-// lane is nil when the Reviewer has no Lanes.
-func (r *Reviewer) attempt(ctx context.Context, log *slog.Logger, j Job) (*review.Result, review.PullRequest, *route.Decision, error) {
+// finishCheckReliably completes a check run, retrying a failed update
+// within ctx: a check left in progress blocks the merge until the
+// reconciler takes it for lost. A final failure is logged.
+func (r *Reviewer) finishCheckReliably(ctx context.Context, log *slog.Logger, g *gh, repo string, id int64, conclusion string, out checkOutput) {
+	var err error
+	for i, wait := range []time.Duration{0, 2 * time.Second, 10 * time.Second} {
+		if i > 0 {
+			select {
+			case <-ctx.Done():
+				log.Error("completing the check failed", "repo", repo, "check", id, "err", err)
+				return
+			case <-time.After(wait):
+			}
+		}
+		if err = g.finishCheck(ctx, repo, id, conclusion, out); err == nil {
+			return
+		}
+	}
+	log.Error("completing the check failed", "repo", repo, "check", id, "conclusion", conclusion, "err", err)
+}
+
+// reviewMeta is what kind of review ran, and in which lane.
+type reviewMeta struct {
+	Kind  string // KindFull, KindIncremental or KindFinal
+	Since string // the earlier head, for an incremental review
+	Head  string
+	Lane  *route.Decision // nil when the service doesn't route
+}
+
+// attempt fetches, plans (full or incremental), routes, checks out and
+// reviews the job's head once.
+func (r *Reviewer) attempt(ctx context.Context, log *slog.Logger, j Job) (*review.Result, review.PullRequest, reviewMeta, error) {
+	m := reviewMeta{Kind: KindFull, Head: j.HeadSHA}
 	g, err := r.client(ctx, j.InstallationID)
 	if err != nil {
-		return nil, review.PullRequest{}, nil, err
+		return nil, review.PullRequest{}, m, err
 	}
 	src := &source.Client{Token: g.token, BaseURL: r.GitHubAPI}
 	p, err := src.FetchPRAt(ctx, j.Repo, j.Number, j.HeadSHA)
 	if err != nil {
-		return nil, p, nil, err
+		return nil, p, m, err
+	}
+	m.Head = p.HeadSHA
+	inc, err := r.plan(ctx, g, src, j, p)
+	if err != nil {
+		return nil, p, m, err
+	}
+	switch {
+	case j.Kind == KindFinal:
+		m.Kind = KindFinal
+	case inc != nil:
+		m.Kind, m.Since = KindIncremental, inc.SinceSHA
 	}
 	opt := r.Options
 	opt.Finder, opt.Verifier = r.Finder, r.Verifier
-	var lane *route.Decision
 	if r.Lanes != nil {
-		d, err := r.route(ctx, log, src, p)
+		d, err := r.laneFor(ctx, log, src, p, m.Kind, inc)
 		if err != nil {
-			return nil, p, nil, err
+			return nil, p, m, err
 		}
 		if opt.Passes = r.Lanes[d.Lane]; len(opt.Passes) == 0 {
-			return nil, p, nil, fmt.Errorf("lane %s has no finder passes", d.Lane)
+			return nil, p, m, fmt.Errorf("lane %s has no finder passes", d.Lane)
 		}
-		lane = &d
+		m.Lane = &d
 	}
 	dir, err := source.TempDir()
 	if err != nil {
-		return nil, p, lane, err
+		return nil, p, m, err
 	}
 	defer func() { _ = source.Clean(dir) }()
 	rules, err := src.Checkout(ctx, j.Repo, p.BaseSHA, p.HeadSHA, dir)
 	if err != nil {
-		return nil, p, lane, err
+		return nil, p, m, err
 	}
-	in := review.Input{PR: p, Workdir: dir, Rules: rules}
+	in := review.Input{PR: p, Workdir: dir, Rules: rules, Incremental: inc}
 	if r.ModCache != "" {
 		if ok, derr := source.DownloadGoModules(ctx, dir, r.ModCache); derr == nil && ok {
 			in.ReadOnlyRoots = []string{r.ModCache}
 		}
 	}
 	res, err := review.Review(ctx, in, opt)
-	return res, p, lane, err
+	return res, p, m, err
+}
+
+// plan decides whether the job's head can be reviewed incrementally: the
+// pull request has an earlier surveyor review whose head is an ancestor
+// of this one. A forced full review (a check re-run, the deep label), a
+// final review, a first review, a force-push or a rebase reviews the
+// whole change (nil).
+func (r *Reviewer) plan(ctx context.Context, g *gh, src *source.Client, j Job, p review.PullRequest) (*review.Incremental, error) {
+	if j.Kind != "" || r.AppSlug == "" {
+		return nil, nil
+	}
+	reviews, err := g.appReviews(ctx, j.Repo, j.Number, r.AppSlug)
+	if err != nil {
+		return nil, fmt.Errorf("listing earlier reviews: %w", err)
+	}
+	if len(reviews) == 0 {
+		return nil, nil
+	}
+	last := reviews[len(reviews)-1]
+	if last.CommitID == "" || last.CommitID == p.HeadSHA {
+		return nil, nil
+	}
+	status, diff, err := src.Compare(ctx, j.Repo, last.CommitID, p.HeadSHA)
+	if err != nil {
+		return nil, fmt.Errorf("comparing with the last reviewed head: %w", err)
+	}
+	if status != "ahead" || strings.TrimSpace(diff) == "" {
+		return nil, nil
+	}
+	threads, err := g.appThreads(ctx, j.Repo, j.Number, r.AppSlug)
+	if err != nil {
+		return nil, fmt.Errorf("reading earlier review threads: %w", err)
+	}
+	return &review.Incremental{SinceSHA: last.CommitID, Diff: diff, Prior: renderPrior(reviews, threads)}, nil
+}
+
+// laneFor routes a review by its kind. A full review routes the whole
+// change. An incremental review routes only the new commits, and never
+// runs deep: deep reviews belong to full reviews, so a busy pull request
+// doesn't pay for one per push. A final review of a default-lane change
+// runs deep, for a different set of models than the first review had.
+func (r *Reviewer) laneFor(ctx context.Context, log *slog.Logger, src *source.Client, p review.PullRequest, kind string, inc *review.Incremental) (route.Decision, error) {
+	switch kind {
+	case KindIncremental:
+		q := p
+		q.Diff, q.Labels = inc.Diff, nil
+		d, err := r.route(ctx, log, src, q)
+		if err == nil && d.Lane == route.Deep {
+			d.Lane = route.Default
+			d.Reasons = append(d.Reasons, "incremental reviews run at most the default lane")
+		}
+		return d, err
+	case KindFinal:
+		d, err := r.route(ctx, log, src, p)
+		if err == nil && d.Lane == route.Default {
+			d.Lane = route.Deep
+			d.Reasons = append(d.Reasons, "the final review of a default-lane change runs deep")
+		}
+		return d, err
+	}
+	return r.route(ctx, log, src, p)
 }
 
 // route picks the pull request's lane, with the routing config from its
@@ -277,7 +391,7 @@ func retry(ctx context.Context, delays []time.Duration, f func() error, onRetry 
 
 // publish posts the comment review and completes the check, with a token
 // fetched now rather than the one the review started with.
-func (r *Reviewer) publish(ctx context.Context, log *slog.Logger, j Job, checkID int64, res *review.Result, diff string, lane *route.Decision) error {
+func (r *Reviewer) publish(ctx context.Context, log *slog.Logger, j Job, checkID int64, res *review.Result, diff string, m reviewMeta) error {
 	g, err := r.client(ctx, j.InstallationID)
 	if err != nil {
 		return err
@@ -285,7 +399,7 @@ func (r *Reviewer) publish(ctx context.Context, log *slog.Logger, j Job, checkID
 	// Always post, even with no findings: in shadow mode the review is how
 	// people see that surveyor looked, and it puts surveyor in the PR's
 	// Reviewers list the way any submitted review does.
-	body, comments := buildReview(res, diff, lane)
+	body, comments := buildReview(res, diff, m)
 	if err := g.commentReview(ctx, j.Repo, j.Number, j.HeadSHA, body, comments); err != nil && len(comments) > 0 {
 		// An inline comment GitHub won't place rejects the whole review;
 		// post everything in the body instead.
@@ -296,7 +410,10 @@ func (r *Reviewer) publish(ctx context.Context, log *slog.Logger, j Job, checkID
 	} else if err != nil {
 		return fmt.Errorf("posting the review: %w", err)
 	}
-	return g.finishCheck(ctx, j.Repo, checkID, checkConclusion(res), checkSummary(res, lane))
+	if checkID == 0 {
+		return nil
+	}
+	return g.finishCheck(ctx, j.Repo, checkID, checkConclusion(res), checkSummary(res, m))
 }
 
 // superseded reports whether a job ended because a newer head cancelled
