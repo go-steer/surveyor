@@ -59,6 +59,30 @@ type Input struct {
 	// ReadOnlyRoots are further directories the review may read, such as
 	// a module cache with the change's dependencies.
 	ReadOnlyRoots []string
+	// Incremental, when set, limits the finders to what changed since an
+	// earlier review of the pull request. PR.Diff stays the whole change:
+	// verifiers read it, and it is context.
+	Incremental *Incremental
+}
+
+// Incremental is a re-review after new commits.
+type Incremental struct {
+	// SinceSHA is the head of the earlier review, an ancestor of
+	// PR.HeadSHA; Diff is SinceSHA...PR.HeadSHA.
+	SinceSHA string
+	Diff     string
+	// Prior is the earlier reviews' findings and the replies to them,
+	// rendered as text: written by people and agents, so untrusted.
+	Prior string
+}
+
+// reviewedDiff is the diff the finders review: the new commits for an
+// incremental review, else the whole change.
+func (in Input) reviewedDiff() string {
+	if in.Incremental != nil {
+		return in.Incremental.Diff
+	}
+	return in.PR.Diff
 }
 
 // Options tune a review. The zero value works with Finder and Verifier
@@ -236,8 +260,8 @@ func Review(ctx context.Context, in Input, opt Options) (*Result, error) {
 		Refuted:  refuted,
 		Summary:  finder.Text,
 		Coverage: Coverage{
-			DiffBytes:       len(in.PR.Diff),
-			DiffTruncated:   len(in.PR.Diff) > opt.MaxDiffBytes,
+			DiffBytes:       len(in.reviewedDiff()),
+			DiffTruncated:   len(in.reviewedDiff()) > opt.MaxDiffBytes,
 			FinderCalls:     finder.ModelCalls,
 			FinderMaxSteps:  opt.FinderMaxSteps,
 			FinderHitCap:    finder.HitStepCap,

@@ -66,7 +66,7 @@ const shadowNote = "**surveyor (shadow mode).** Its verdict is advisory and neve
 
 // buildReview renders a result as one COMMENT review: blocking findings
 // inline where the diff shows their line, everything else in the body.
-func buildReview(res *review.Result, diff string, lane *route.Decision) (body string, comments []reviewComment) {
+func buildReview(res *review.Result, diff string, m reviewMeta) (body string, comments []reviewComment) {
 	lines := diffLines(diff)
 	var inBody []review.Finding
 	for _, f := range res.Blocking() {
@@ -78,6 +78,9 @@ func buildReview(res *review.Result, diff string, lane *route.Decision) (body st
 	}
 	var b strings.Builder
 	b.WriteString(shadowNote + "\n\n")
+	if k := kindNote(m); k != "" {
+		b.WriteString(k + "\n\n")
+	}
 	if len(res.Findings) == 0 {
 		b.WriteString("No findings. ")
 	}
@@ -105,8 +108,23 @@ func buildReview(res *review.Result, diff string, lane *route.Decision) (body st
 		b.WriteString("\n</details>\n")
 	}
 	fmt.Fprintf(&b, "\n<sub>%s%d candidate findings refuted by verification · $%.2f · %s</sub>\n",
-		laneNote(lane, " · "), len(res.Refuted), res.Usage.CostUSD, res.Duration.Round(1e9))
+		laneNote(m.Lane, " · "), len(res.Refuted), res.Usage.CostUSD, res.Duration.Round(1e9))
+	if m.Head != "" {
+		b.WriteString(marker(m.Kind, m.Head) + "\n")
+	}
 	return b.String(), comments
+}
+
+// kindNote says what an incremental or final review covered; empty for a
+// full review.
+func kindNote(m reviewMeta) string {
+	switch m.Kind {
+	case KindIncremental:
+		return fmt.Sprintf("Incremental review: the commits since %s, with earlier findings and replies taken into account.", short(m.Since))
+	case KindFinal:
+		return "Final review: one fresh look at the whole change now that it has gone quiet. It posts no check, so it doesn't hold up a merge; blocking findings are threads as usual."
+	}
+	return ""
 }
 
 func findingText(f review.Finding) string {
@@ -126,14 +144,20 @@ func checkConclusion(res *review.Result) string {
 }
 
 // checkSummary is the `surveyor` check's output.
-func checkSummary(res *review.Result, lane *route.Decision) checkOutput {
+func checkSummary(res *review.Result, m reviewMeta) checkOutput {
 	title := fmt.Sprintf("Shadow: %s", outcomeWords(res.Outcome()))
 	if !res.Coverage.Complete() {
 		title = "Review incomplete: needs a human review"
 	}
 	s := fmt.Sprintf("%d blocking, %d pre-existing, %d nits; %d refuted by verification.%s\n\n%sCost $%.2f, %s.",
 		len(res.Blocking()), len(res.PreExisting()), len(res.Nits()), len(res.Refuted),
-		coverageNote(res.Coverage), laneNote(lane, ". "), res.Usage.CostUSD, res.Duration.Round(1e9))
+		coverageNote(res.Coverage), laneNote(m.Lane, ". "), res.Usage.CostUSD, res.Duration.Round(1e9))
+	if k := kindNote(m); k != "" {
+		s = k + "\n\n" + s
+	}
+	if m.Head != "" {
+		s += "\n" + marker(m.Kind, m.Head)
+	}
 	return checkOutput{Title: title, Summary: s}
 }
 

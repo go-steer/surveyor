@@ -57,6 +57,10 @@ type Server struct {
 	ReviewTimeout time.Duration
 	// Workers bounds reviews running at once. Default 2.
 	Workers int
+	// Settle is how long a push's review waits before starting, so a
+	// burst of pushes is reviewed once, at its last head; a newer push
+	// replaces a waiting review for free. Zero starts at once.
+	Settle time.Duration
 	// BodyTimeout bounds reading a webhook body. Default 30s.
 	BodyTimeout time.Duration
 	Log         *slog.Logger
@@ -195,7 +199,17 @@ type running struct {
 // for an older head is refused (errStale) instead of replacing a newer
 // one. A check re-run carries no time: it replaces a review of its own
 // head, but not of another. Once shutdown begins it returns ErrShutdown.
-func (s *Server) enqueue(j Job) error {
+func (s *Server) enqueue(j Job) error { return s.submit(j, false) }
+
+// errBusy refuses an EnqueueIfIdle while a review for the pull request is
+// waiting or running.
+var errBusy = errors.New("a review for this pull request is already in progress")
+
+// submit is enqueue; with ifIdle it refuses (errBusy) when a review for the
+// pull request is waiting or running, deciding under the same lock that
+// registers the new review, so a delivery arriving in between can't be
+// cancelled by it.
+func (s *Server) submit(j Job, ifIdle bool) error {
 	s.init()
 	s.mu.Lock()
 	if s.closed {
@@ -203,6 +217,10 @@ func (s *Server) enqueue(j Job) error {
 		return ErrShutdown
 	}
 	prev, busy := s.running[j.Key()]
+	if ifIdle && busy {
+		s.mu.Unlock()
+		return errBusy
+	}
 	switch {
 	case !j.UpdatedAt.IsZero() && j.UpdatedAt.Before(s.latest[j.Key()]):
 		s.mu.Unlock()
@@ -233,6 +251,15 @@ func (s *Server) enqueue(j Job) error {
 			s.mu.Unlock()
 			cancel(nil)
 		}()
+		if j.Settle && s.Settle > 0 {
+			t := time.NewTimer(s.Settle)
+			select {
+			case <-t.C:
+			case <-ctx.Done():
+				t.Stop()
+				return
+			}
+		}
 		select {
 		case s.sem <- struct{}{}:
 		case <-ctx.Done():
@@ -267,14 +294,7 @@ func (s *Server) enqueue(j Job) error {
 // request, whatever its head: the reconciler uses it to fill gaps without
 // interrupting work in progress. It reports whether a review was started.
 func (s *Server) EnqueueIfIdle(j Job) bool {
-	s.init()
-	s.mu.Lock()
-	_, busy := s.running[j.Key()]
-	s.mu.Unlock()
-	if busy {
-		return false
-	}
-	return s.enqueue(j) == nil
+	return s.submit(j, true) == nil
 }
 
 // Wait blocks until every started review has returned (tests, shutdown).

@@ -209,8 +209,9 @@ On the App's settings page:
     gates the merge: the check still ends neutral. Read the review body
     as well as the threads.
 
-- Every non-draft PR in an installed repo gets one review per pushed head.
-  A newer push cancels a review still running for an older one.
+- Every non-draft PR in an installed repo is reviewed when it opens and
+  after each burst of pushes; see "Re-reviews" below. A newer push cancels
+  a review still waiting or running for an older one.
 - **Every author's PRs:** `SURVEYOR_AUTHORS` in `deploy/surveyor.yaml` is
   empty since 2026-11-29 (it started with only the maintainer's). A
   comma-separated list limits reviews to those authors, but don't set one
@@ -303,6 +304,44 @@ strongest pair measured (93 of 126 defects, 19 of 25 known bugs).
   rules plus its config put 15% in light, 46% in default and 39% in deep.
 - **Changing the lanes:** `SURVEYOR_LANES` in `deploy/surveyor.yaml`, as
   `lane=model:style,...;...` (default in `route.DefaultLanes`).
+
+## Re-reviews
+
+Reviewing every push in full was the main cost in the first two days of
+shadow mode (#1646 had 9 heads and cost $39.77), and each full re-review
+also reported findings in code an earlier review had already passed.
+Re-reviews now work in three steps:
+
+- **A push waits before its review starts** (`SURVEYOR_SETTLE`, default
+  4m). A newer push replaces the waiting review at no cost, so a burst of
+  pushes is reviewed once, at its last head. Opening a PR waits too;
+  marking it ready for review, re-running the check and adding
+  `review:deep` start at once.
+- **Later pushes are reviewed incrementally.** When surveyor has already
+  reviewed an ancestor of the new head, the finders review only the
+  commits since then, with the rest of the change as context. They also
+  read surveyor's earlier findings and every reply to them, and don't
+  report a finding again that was fixed, answered or declined. Incremental
+  reviews route only the new commits and never run deep.
+  - A force-push or rebase (the old head is no longer an ancestor), a
+    check re-run, or adding `review:deep` reviews the whole change.
+  - The history comes from the PR itself: each review ends with a hidden
+    `<!-- surveyor kind=... head=... -->` marker, so a restart loses
+    nothing. A surveyor review without a marker counts as full.
+- **A quiet PR gets one final full review.** When the latest review of a
+  PR was incremental and its head hasn't changed for `SURVEYOR_QUIET_AFTER`
+  (default 30m), the reconciler queues one fresh full review of the whole
+  change. A default-lane change gets the deep lane for it (Opus and Neon),
+  a different set of models from its first review. The final review posts
+  no check run, so it never holds up a PR that is ready to merge; its
+  blocking findings are review threads as usual.
+
+Why the final review: on #1646 and #1647, 16 of the 28 new blocking
+findings in later full reviews were in code an earlier review had already
+seen, because a review samples (each run reads the change differently and
+stops after a handful of findings). Incremental reviews would lose those;
+one deliberate fresh look per PR recovers them, at the point where it
+matters, instead of one per push.
 
 ## Fault tolerance
 
