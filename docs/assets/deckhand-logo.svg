@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <!-- deckhand: an anchor with a rope. Go brand palette: Gopher Blue #00ADD8,
+       Teal #00758D, Fuchsia #CE3262. -->
+  <rect x="0" y="0" width="512" height="512" fill="#00ADD8"/>
+  <!-- ring -->
+  <circle cx="256" cy="112" r="38" fill="none" stroke="#FFFFFF" stroke-width="26"/>
+  <!-- shank and stock -->
+  <path d="M256 150 L256 404" stroke="#FFFFFF" stroke-width="34" stroke-linecap="round"/>
+  <path d="M176 196 L336 196" stroke="#FFFFFF" stroke-width="30" stroke-linecap="round"/>
+  <!-- arms -->
+  <path d="M120 300 Q140 410 256 418 Q372 410 392 300" fill="none" stroke="#FFFFFF" stroke-width="34" stroke-linecap="round"/>
+  <!-- flukes -->
+  <path d="M120 300 L92 336 M120 300 L156 318" stroke="#FFFFFF" stroke-width="28" stroke-linecap="round"/>
+  <path d="M392 300 L420 336 M392 300 L356 318" stroke="#FFFFFF" stroke-width="28" stroke-linecap="round"/>
+  <!-- rope through the ring, with a white edge so it doesn't rely on hue -->
+  <path d="M256 112 C330 120 372 168 352 236 C334 296 268 290 286 344" fill="none" stroke="#FFFFFF" stroke-width="34" stroke-linecap="round"/>
+  <path d="M256 112 C330 120 372 168 352 236 C334 296 268 290 286 344" fill="none" stroke="#CE3262" stroke-width="20" stroke-linecap="round"/>
+</svg>
