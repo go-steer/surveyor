@@ -1,3 +1,5 @@
+<img src="docs/assets/surveyor-logo.png" alt="surveyor logo: a ship under a magnifier" width="96" align="right">
+
 # surveyor
 
 AI code review for [go-steer](https://github.com/go-steer) pull requests.
