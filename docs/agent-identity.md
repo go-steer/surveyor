@@ -125,6 +125,9 @@ After creating it:
    agents on GKE, keep it in Secret Manager and mount it.
 3. Install the App on go-steer with **Only select repositories**: start with
    `surveyor` and `core-agent`, then add repos as their baseline issues land.
+4. In the App's settings, under **Display information**, upload the logo
+   [`docs/assets/deckhand-logo.png`](./assets/deckhand-logo.png): an anchor
+   with a rope, in the same Go palette as surveyor's logo.
 
 ### Why no Workflows permission (for now)
 
