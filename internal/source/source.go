@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -97,9 +98,12 @@ func (c *Client) FetchPR(ctx context.Context, repo string, number int) (review.P
 		return review.PullRequest{}, fmt.Errorf("source: %q is not owner/name", repo)
 	}
 	var meta struct {
-		Title string `json:"title"`
-		Body  string `json:"body"`
-		Base  struct {
+		Title  string `json:"title"`
+		Body   string `json:"body"`
+		Labels []struct {
+			Name string `json:"name"`
+		} `json:"labels"`
+		Base struct {
 			SHA string `json:"sha"`
 		} `json:"base"`
 		Head struct {
@@ -118,8 +122,12 @@ func (c *Client) FetchPR(ctx context.Context, repo string, number int) (review.P
 	if err != nil {
 		return review.PullRequest{}, err
 	}
+	var labels []string
+	for _, l := range meta.Labels {
+		labels = append(labels, l.Name)
+	}
 	return review.PullRequest{
-		Repo: repo, Number: number, Title: meta.Title, Body: meta.Body,
+		Repo: repo, Number: number, Title: meta.Title, Body: meta.Body, Labels: labels,
 		BaseSHA: meta.Base.SHA, HeadSHA: meta.Head.SHA, Diff: string(diff),
 	}, nil
 }
@@ -152,9 +160,34 @@ func (c *Client) get(ctx context.Context, path, accept string) ([]byte, error) {
 		return nil, fmt.Errorf("source: GET %s: %w", path, err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("source: GET %s: HTTP %d: %s", path, resp.StatusCode, strings.TrimSpace(string(body[:min(len(body), 300)])))
+		return nil, &HTTPError{Path: path, Status: resp.StatusCode, Body: strings.TrimSpace(string(body[:min(len(body), 300)]))}
 	}
 	return body, nil
+}
+
+// HTTPError is a GitHub API response other than 200 OK.
+type HTTPError struct {
+	Path   string
+	Status int
+	Body   string
+}
+
+func (e *HTTPError) Error() string {
+	return fmt.Sprintf("source: GET %s: HTTP %d: %s", e.Path, e.Status, e.Body)
+}
+
+// FileAt returns a file's content at ref (a commit SHA or branch), or nil
+// when the file doesn't exist there.
+func (c *Client) FileAt(ctx context.Context, repo, ref, name string) ([]byte, error) {
+	if !repoName.MatchString(repo) {
+		return nil, fmt.Errorf("source: %q is not owner/name", repo)
+	}
+	body, err := c.get(ctx, fmt.Sprintf("/repos/%s/contents/%s?ref=%s", repo, name, url.QueryEscape(ref)), "application/vnd.github.raw+json")
+	var he *HTTPError
+	if errors.As(err, &he) && he.Status == http.StatusNotFound {
+		return nil, nil
+	}
+	return body, err
 }
 
 // Checkout clones repo into dir (which must not exist or be empty) and
@@ -165,16 +198,16 @@ func (c *Client) Checkout(ctx context.Context, repo, base, head, dir string) (ru
 	if !repoName.MatchString(repo) {
 		return "", fmt.Errorf("source: %q is not owner/name", repo)
 	}
-	url := "https://github.com/" + repo + ".git"
+	cloneURL := "https://github.com/" + repo + ".git"
 	if c.CloneURL != nil {
-		url = c.CloneURL(repo)
+		cloneURL = c.CloneURL(repo)
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
 	steps := [][]string{
 		{"init", "-q"},
-		{"remote", "add", "origin", url},
+		{"remote", "add", "origin", cloneURL},
 		{"fetch", "-q", "--filter=blob:none", "--depth=1", "origin", head},
 		{"-c", "advice.detachedHead=false", "checkout", "-q", "--detach", head},
 	}

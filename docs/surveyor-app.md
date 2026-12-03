@@ -202,12 +202,21 @@ On the App's settings page:
   person's comment. The
   verdict and the `surveyor` check stay advisory; nits and pre-existing
   findings sit in the review body, which is not a thread.
+  - **Not every blocking finding becomes a thread.** One whose line isn't
+    in the diff (GitHub accepts inline comments only there) is listed in
+    the review body under "Blocking, outside the diff", and when GitHub
+    rejects the inline comments, all of them go to the body. Neither
+    gates the merge: the check still ends neutral. Read the review body
+    as well as the threads.
 
 - Every non-draft PR in an installed repo gets one review per pushed head.
   A newer push cancels a review still running for an older one.
 - **Every author's PRs:** `SURVEYOR_AUTHORS` in `deploy/surveyor.yaml` is
   empty since 2026-11-29 (it started with only the maintainer's). A
-  comma-separated list limits reviews to those authors.
+  comma-separated list limits reviews to those authors, but don't set one
+  in a repo that requires the `surveyor` check: a PR by anyone else gets
+  no check and can never merge (and the reconciler queues it again on
+  every pass).
 - **Every review is posted,** clean ones included ("No findings. Outcome if
   enforced: would approve."), so a PR shows that surveyor looked and lists it
   among the reviewers.
@@ -234,6 +243,66 @@ On the App's settings page:
 - **Results history:** each review's full result goes to the results
   bucket. After two to three weeks it's compared with what happened to
   each PR, and with CodeRabbit's advisory comments on the same PRs.
+
+## Routing
+
+Each pull request is reviewed in one of three lanes (`internal/route`). The
+lane, and why it was picked, is named in the review's footer, in the
+`surveyor` check's summary, and in the results record (`route`).
+
+| Lane | When | Finder passes | Cost per review, measured |
+|---|---|---|---|
+| light | every changed file is docs, tests or generated | Sonnet, one pass with the completeness check (`omissions`) | about $0.60 |
+| default | everything else | Sonnet `lenses` (three passes) and one Gemini 4 Hydrogen `omissions` pass | about $4.20 |
+| deep | a sensitive path, over 1000 changed lines, over 8 directories, or the `review:deep` label | one Opus 5.5 and one Gemini 4 Neon `omissions` pass | about $8 |
+
+Every lane verifies with Sonnet (`SURVEYOR_VERIFY_MODEL`). The numbers come
+from the replay harness (`docs/replay.md`): a second model family finds
+defects a second pass on the same model misses. On the held-out set, Sonnet
+`lenses` plus one Hydrogen pass found 57 of 71 defects and 13 of 21 known
+bugs, against 52 and 10 with a second Sonnet pass. Opus plus Neon was the
+strongest pair measured (93 of 126 defects, 19 of 25 known bugs).
+
+- **The rules.**
+  - Line and directory counts leave out light files.
+  - A built-in light file on a built-in sensitive path
+    (`pkg/auth/auth_test.go`) stays light.
+  - A repository's `deep_paths` patterns with a slash name paths
+    explicitly and always count, docs and tests included, so a repository
+    can send Markdown agent manifests deep. Name patterns (no slash) act
+    like the built-ins and skip docs and tests.
+  - Deep wins over light: a repository's `light_paths` never hide a
+    sensitive file.
+  - Built-in sensitive paths are any path element matching `*auth*`,
+    `*security*`, `*secret*`, `*credential*`, `*crypto*`,
+    `*permission*`, `*sandbox*`, `*token*`, `*tls*` or `*rbac*`, and
+    `.github/workflows/**`, `.github/actions/**`, `.github/surveyor.yaml`
+    and `CODEOWNERS` (a change that weakens review or gating gets the
+    strongest review).
+  - Built-in light files are `*.md`, `docs/`, `*_test.go`, `testdata/`,
+    `changelog.d/**`, `LICENSE`, `go.sum`, `*.pb.go`, `*_gen.go` and
+    `zz_generated*`.
+- **A repository adds its own paths** in `.github/surveyor.yaml`, read from
+  the base commit, so a pull request can't reroute its own review:
+
+  ```yaml
+  routing:
+    deep_paths: [pkg/approval/**, pkg/models/**]
+    light_paths: [examples/**]
+  ```
+
+  A pattern without a slash matches any path element; one with a slash
+  matches the whole path, with `**` spanning directories. A config that
+  doesn't parse is ignored (the review says so) and the built-in rules
+  apply.
+- **Adding the `review:deep` label** re-reviews the current head in the
+  deep lane. Removing it doesn't re-review.
+- **Trying rules before they land:** `surveyor route --repo owner/name
+  [--config file] PR...` prints each pull request's lane without reviewing.
+  Over core-agent's 168 pull requests from November 2026, the built-in
+  rules plus its config put 15% in light, 46% in default and 39% in deep.
+- **Changing the lanes:** `SURVEYOR_LANES` in `deploy/surveyor.yaml`, as
+  `lane=model:style,...;...` (default in `route.DefaultLanes`).
 
 ## Fault tolerance
 

@@ -27,6 +27,7 @@ import (
 
 	"github.com/go-steer/surveyor/internal/ghapp"
 	"github.com/go-steer/surveyor/internal/review"
+	"github.com/go-steer/surveyor/internal/route"
 	"github.com/go-steer/surveyor/internal/source"
 )
 
@@ -38,6 +39,9 @@ type Reviewer struct {
 	// else (style, levels, pricing).
 	Finder, Verifier adkmodel.LLM
 	Options          review.Options
+	// Lanes, when set, route each pull request (internal/route) and run
+	// its lane's finder passes in place of Finder and Options.FinderStyle.
+	Lanes map[string][]review.Pass
 	// ModCache is a writable directory for the reviewed modules'
 	// dependencies; empty skips dependency download.
 	ModCache string
@@ -149,13 +153,14 @@ func (r *Reviewer) Run(ctx context.Context, j Job) (err error) {
 	}()
 
 	var (
-		res *review.Result
-		p   review.PullRequest
+		res  *review.Result
+		p    review.PullRequest
+		lane *route.Decision
 	)
 	delays := r.retryDelays()
 	err = retry(ctx, delays, func() error {
 		var aerr error
-		res, p, aerr = r.attempt(ctx, j)
+		res, p, lane, aerr = r.attempt(ctx, log, j)
 		return aerr
 	}, func(attempt int, aerr error) {
 		// The check stays in progress across attempts, so a transient
@@ -168,32 +173,47 @@ func (r *Reviewer) Run(ctx context.Context, j Job) (err error) {
 				Summary: "The previous attempt failed: " + aerr.Error()})
 		}
 	})
+	rec.Route = lane // a failed review keeps its lane too
 	if err != nil {
 		return err
 	}
 	rec.Result, rec.Outcome = res, res.Outcome()
-	return r.publish(ctx, log, j, checkID, res, p.Diff)
+	return r.publish(ctx, log, j, checkID, res, p.Diff, lane)
 }
 
-// attempt fetches, checks out and reviews the job's head once.
-func (r *Reviewer) attempt(ctx context.Context, j Job) (*review.Result, review.PullRequest, error) {
+// attempt fetches, routes, checks out and reviews the job's head once. The
+// lane is nil when the Reviewer has no Lanes.
+func (r *Reviewer) attempt(ctx context.Context, log *slog.Logger, j Job) (*review.Result, review.PullRequest, *route.Decision, error) {
 	g, err := r.client(ctx, j.InstallationID)
 	if err != nil {
-		return nil, review.PullRequest{}, err
+		return nil, review.PullRequest{}, nil, err
 	}
-	src := &source.Client{Token: g.token}
+	src := &source.Client{Token: g.token, BaseURL: r.GitHubAPI}
 	p, err := src.FetchPRAt(ctx, j.Repo, j.Number, j.HeadSHA)
 	if err != nil {
-		return nil, p, err
+		return nil, p, nil, err
+	}
+	opt := r.Options
+	opt.Finder, opt.Verifier = r.Finder, r.Verifier
+	var lane *route.Decision
+	if r.Lanes != nil {
+		d, err := r.route(ctx, log, src, p)
+		if err != nil {
+			return nil, p, nil, err
+		}
+		if opt.Passes = r.Lanes[d.Lane]; len(opt.Passes) == 0 {
+			return nil, p, nil, fmt.Errorf("lane %s has no finder passes", d.Lane)
+		}
+		lane = &d
 	}
 	dir, err := source.TempDir()
 	if err != nil {
-		return nil, p, err
+		return nil, p, lane, err
 	}
 	defer func() { _ = source.Clean(dir) }()
 	rules, err := src.Checkout(ctx, j.Repo, p.BaseSHA, p.HeadSHA, dir)
 	if err != nil {
-		return nil, p, err
+		return nil, p, lane, err
 	}
 	in := review.Input{PR: p, Workdir: dir, Rules: rules}
 	if r.ModCache != "" {
@@ -201,10 +221,29 @@ func (r *Reviewer) attempt(ctx context.Context, j Job) (*review.Result, review.P
 			in.ReadOnlyRoots = []string{r.ModCache}
 		}
 	}
-	opt := r.Options
-	opt.Finder, opt.Verifier = r.Finder, r.Verifier
 	res, err := review.Review(ctx, in, opt)
-	return res, p, err
+	return res, p, lane, err
+}
+
+// route picks the pull request's lane, with the routing config from its
+// base commit. A config that doesn't parse is ignored, with a reason in
+// the decision, rather than blocking the review: the built-in rules still
+// apply.
+func (r *Reviewer) route(ctx context.Context, log *slog.Logger, src *source.Client, p review.PullRequest) (route.Decision, error) {
+	data, err := src.FileAt(ctx, p.Repo, p.BaseSHA, route.ConfigFile)
+	if err != nil {
+		return route.Decision{}, fmt.Errorf("reading %s: %w", route.ConfigFile, err)
+	}
+	cfg, cerr := route.ParseConfig(data)
+	if cerr != nil {
+		log.Warn("ignoring the routing config", "repo", p.Repo, "err", cerr)
+		cfg = route.Config{}
+	}
+	d := route.Route(p.Diff, p.Labels, cfg)
+	if cerr != nil {
+		d.Reasons = append(d.Reasons, "ignored "+route.ConfigFile+": "+cerr.Error())
+	}
+	return d, nil
 }
 
 // retryDelays are the waits before each retry. Nil means the default: two
@@ -238,7 +277,7 @@ func retry(ctx context.Context, delays []time.Duration, f func() error, onRetry 
 
 // publish posts the comment review and completes the check, with a token
 // fetched now rather than the one the review started with.
-func (r *Reviewer) publish(ctx context.Context, log *slog.Logger, j Job, checkID int64, res *review.Result, diff string) error {
+func (r *Reviewer) publish(ctx context.Context, log *slog.Logger, j Job, checkID int64, res *review.Result, diff string, lane *route.Decision) error {
 	g, err := r.client(ctx, j.InstallationID)
 	if err != nil {
 		return err
@@ -246,7 +285,7 @@ func (r *Reviewer) publish(ctx context.Context, log *slog.Logger, j Job, checkID
 	// Always post, even with no findings: in shadow mode the review is how
 	// people see that surveyor looked, and it puts surveyor in the PR's
 	// Reviewers list the way any submitted review does.
-	body, comments := buildReview(res, diff)
+	body, comments := buildReview(res, diff, lane)
 	if err := g.commentReview(ctx, j.Repo, j.Number, j.HeadSHA, body, comments); err != nil && len(comments) > 0 {
 		// An inline comment GitHub won't place rejects the whole review;
 		// post everything in the body instead.
@@ -257,7 +296,7 @@ func (r *Reviewer) publish(ctx context.Context, log *slog.Logger, j Job, checkID
 	} else if err != nil {
 		return fmt.Errorf("posting the review: %w", err)
 	}
-	return g.finishCheck(ctx, j.Repo, checkID, checkConclusion(res), checkSummary(res))
+	return g.finishCheck(ctx, j.Repo, checkID, checkConclusion(res), checkSummary(res, lane))
 }
 
 // superseded reports whether a job ended because a newer head cancelled

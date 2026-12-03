@@ -23,6 +23,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/go-steer/surveyor/internal/route"
 )
 
 // verifySignature checks GitHub's X-Hub-Signature-256 header against the
@@ -58,7 +60,11 @@ type Job struct {
 func (j Job) Key() string { return fmt.Sprintf("%s#%d", j.Repo, j.Number) }
 
 type prEvent struct {
-	Action      string `json:"action"`
+	Action string `json:"action"`
+	// Label is the label added or removed, for labeled and unlabeled.
+	Label struct {
+		Name string `json:"name"`
+	} `json:"label"`
 	PullRequest struct {
 		Number    int       `json:"number"`
 		Draft     bool      `json:"draft"`
@@ -101,6 +107,9 @@ type checkRunEvent struct {
 // review".
 var reviewActions = map[string]bool{"opened": true, "synchronize": true, "reopened": true, "ready_for_review": true}
 
+// reviewLabels re-review the head when added: they change the lane.
+var reviewLabels = map[string]bool{route.DeepLabel: true}
+
 // parseEvent turns a webhook delivery into a job, or nil when the event
 // asks for no review. Malformed payloads are errors.
 func parseEvent(event string, body []byte) (*Job, error) {
@@ -110,7 +119,8 @@ func parseEvent(event string, body []byte) (*Job, error) {
 		if err := json.Unmarshal(body, &e); err != nil {
 			return nil, fmt.Errorf("pull_request payload: %w", err)
 		}
-		if !reviewActions[e.Action] || e.PullRequest.Draft {
+		relabel := e.Action == "labeled" && reviewLabels[strings.ToLower(e.Label.Name)]
+		if (!reviewActions[e.Action] && !relabel) || e.PullRequest.Draft || e.PullRequest.State == "closed" {
 			return nil, nil
 		}
 		return &Job{InstallationID: e.Installation.ID, Repo: e.Repository.FullName, Number: e.PullRequest.Number,
