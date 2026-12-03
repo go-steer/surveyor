@@ -381,6 +381,39 @@ func TestReviewFinderStyles(t *testing.T) {
 	}
 }
 
+// Passes give each model its own style: lenses on one, a single omissions
+// pass on another.
+func TestReviewPassesMixStyles(t *testing.T) {
+	root := t.TempDir()
+	mustWrite(t, root+"/main.go", "package main\n")
+	in := Input{PR: PullRequest{Repo: "o/r", Number: 1, Diff: "diff --git a/main.go b/main.go\n"}, Workdir: root}
+	var mu sync.Mutex
+	seen := map[string][]string{}
+	recorder := func(name string) *scriptLLM {
+		return &scriptLLM{step: func(req *adkmodel.LLMRequest) *genai.Content {
+			mu.Lock()
+			seen[name] = append(seen[name], systemText(req))
+			mu.Unlock()
+			return nil
+		}}
+	}
+	a, b := recorder("a"), recorder("b")
+	quiet := &scriptLLM{step: func(*adkmodel.LLMRequest) *genai.Content { return nil }}
+	opt := Options{Verifier: quiet, Passes: []Pass{{Model: a, Style: FinderLenses}, {Model: b, Style: FinderOmissions}}}
+	if _, err := Review(context.Background(), in, opt); err != nil {
+		t.Fatal(err)
+	}
+	if len(seen["a"]) != 3 || len(seen["b"]) != 1 || !strings.Contains(seen["b"][0], "A missing update is a defect") {
+		t.Errorf("model a ran %d passes (want 3 lenses), model b %d (want 1 omissions pass)", len(seen["a"]), len(seen["b"]))
+	}
+	if _, err := Review(context.Background(), in, Options{Verifier: quiet, Passes: []Pass{{Model: a, Style: "loose"}}}); err == nil {
+		t.Error("an unknown pass style should fail")
+	}
+	if _, err := Review(context.Background(), in, Options{Verifier: quiet, Passes: []Pass{{Style: FinderStrict}}}); err == nil {
+		t.Error("a pass without a model should fail")
+	}
+}
+
 // interruptLLM records a finding on its first call, then interrupts its
 // own agent mid-turn, which is how core-agent's context-budget guard cuts
 // a turn whose next request would overflow the window

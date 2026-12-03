@@ -31,6 +31,7 @@ import (
 	"github.com/go-steer/surveyor/internal/ghapp"
 	"github.com/go-steer/surveyor/internal/gsecret"
 	"github.com/go-steer/surveyor/internal/review"
+	"github.com/go-steer/surveyor/internal/route"
 	"github.com/go-steer/surveyor/internal/service"
 	"github.com/go-steer/surveyor/internal/vertex"
 )
@@ -48,9 +49,8 @@ func serve(ctx context.Context, args []string, stderr io.Writer) int {
 	bucket := fs.String("results-bucket", os.Getenv("SURVEYOR_RESULTS_BUCKET"), "GCS bucket for review records (empty: none)")
 	project := fs.String("project", envOr("SURVEYOR_PROJECT", "go-steer-drydock"), "GCP project for Vertex AI")
 	region := fs.String("region", envOr("SURVEYOR_REGION", "global"), "Vertex AI region")
-	model := fs.String("model", envOr("SURVEYOR_MODEL", "claude-sonnet-5-5"), "finder model")
-	verifyModel := fs.String("verify-model", envOr("SURVEYOR_VERIFY_MODEL", ""), "verifier model (default: --model)")
-	style := fs.String("finder-style", envOr("SURVEYOR_FINDER_STYLE", review.FinderLenses), "finder style")
+	lanesSpec := fs.String("lanes", envOr("SURVEYOR_LANES", route.DefaultLanes), "finder passes per review lane: lane=model:style,...;... (lanes light, default, deep)")
+	verifyModel := fs.String("verify-model", envOr("SURVEYOR_VERIFY_MODEL", "claude-sonnet-5-5"), "verifier model, all lanes")
 	authors := fs.String("authors", os.Getenv("SURVEYOR_AUTHORS"), "comma-separated logins to review (empty: everyone)")
 	workers := fs.Int("workers", envInt("SURVEYOR_WORKERS", 2), "reviews at once")
 	modCache := fs.String("modcache", envOr("SURVEYOR_MODCACHE", ""), "writable Go module cache for dependency source (empty: none)")
@@ -79,15 +79,13 @@ func serve(ctx context.Context, args []string, stderr io.Writer) int {
 	if err != nil {
 		return fail(stderr, err)
 	}
-	finder, err := models.Model(ctx, *model)
+	lanes, err := openLanes(ctx, models, *lanesSpec)
 	if err != nil {
 		return fail(stderr, err)
 	}
-	verifier := finder
-	if *verifyModel != "" && *verifyModel != *model {
-		if verifier, err = models.Model(ctx, *verifyModel); err != nil {
-			return fail(stderr, err)
-		}
+	verifier, err := models.Model(ctx, *verifyModel)
+	if err != nil {
+		return fail(stderr, err)
 	}
 	allowed := map[string]bool{}
 	for _, a := range strings.Split(*authors, ",") {
@@ -96,9 +94,9 @@ func serve(ctx context.Context, args []string, stderr io.Writer) int {
 		}
 	}
 	rv := &service.Reviewer{
-		App:    &ghapp.Client{AppID: *appID, Key: key},
-		Finder: finder, Verifier: verifier,
-		Options: review.Options{FinderLevel: "high", VerifierLevel: "medium", FinderStyle: *style,
+		App:   &ghapp.Client{AppID: *appID, Key: key},
+		Lanes: lanes, Verifier: verifier,
+		Options: review.Options{FinderLevel: "high", VerifierLevel: "medium",
 			Pricing: models.Pricing, Backends: models.Backends()},
 		ModCache: *modCache,
 		Store:    service.NewStore(*bucket),
@@ -110,7 +108,7 @@ func serve(ctx context.Context, args []string, stderr io.Writer) int {
 	hs := &http.Server{Addr: *addr, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout: time.Minute, WriteTimeout: time.Minute, IdleTimeout: 2 * time.Minute,
 		BaseContext: func(net.Listener) context.Context { return ctx }}
-	log.Info("surveyor serve listening", "addr", *addr, "app_id", *appID, "mode", "shadow", "model", *model, "style", *style, "authors", *authors)
+	log.Info("surveyor serve listening", "addr", *addr, "app_id", *appID, "mode", "shadow", "lanes", *lanesSpec, "verify_model", *verifyModel, "authors", *authors)
 	served := make(chan error, 1)
 	go func() { served <- hs.ListenAndServe() }()
 	// The reconciler queues reviews for heads a missed webhook or a restart
@@ -137,6 +135,29 @@ func serve(ctx context.Context, args []string, stderr io.Writer) int {
 		return fail(stderr, err)
 	}
 	return 0
+}
+
+// openLanes parses a lane spec and opens each model once.
+func openLanes(ctx context.Context, models *vertex.Models, spec string) (map[string][]review.Pass, error) {
+	specs, err := route.ParseLanes(spec)
+	if err != nil {
+		return nil, err
+	}
+	styles := map[string]bool{review.FinderStrict: true, review.FinderBroad: true, review.FinderOmissions: true, review.FinderLenses: true}
+	lanes := map[string][]review.Pass{}
+	for lane, passes := range specs {
+		for _, p := range passes {
+			if !styles[p.Style] {
+				return nil, fmt.Errorf("lane %s: unknown finder style %q", lane, p.Style)
+			}
+			m, err := models.Model(ctx, p.Model)
+			if err != nil {
+				return nil, fmt.Errorf("lane %s: %w", lane, err)
+			}
+			lanes[lane] = append(lanes[lane], review.Pass{Model: m, Style: p.Style})
+		}
+	}
+	return lanes, nil
 }
 
 // shutdownBudget is the time serve takes to stop, under the manifest's

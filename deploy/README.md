@@ -43,4 +43,6 @@ their `surveyor` check ends as cancelled, "Interrupted"; re-run it from the
 pull request's Checks tab to review that commit.
 
 `SURVEYOR_AUTHORS` is empty, so every author's PRs are reviewed. A
-comma-separated list of logins limits reviews to those authors.
+comma-separated list of logins limits reviews to those authors. Leave it
+empty in any repo that requires the `surveyor` check: other authors' PRs
+would get no check and could never merge.

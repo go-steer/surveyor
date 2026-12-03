@@ -42,6 +42,8 @@ import (
 
 	"github.com/go-steer/surveyor/internal/ghapp"
 	"github.com/go-steer/surveyor/internal/review"
+	"github.com/go-steer/surveyor/internal/route"
+	"github.com/go-steer/surveyor/internal/source"
 )
 
 func sign(secret, body []byte) string {
@@ -82,6 +84,18 @@ func TestParseEvent(t *testing.T) {
 	}{{"opened", true}, {"closed", false}, {"labeled", false}} {
 		if j, err := parseEvent("pull_request", prPayload(tc.action, tc.draft)); err != nil || j != nil {
 			t.Errorf("%s (draft %v): want no job, got %+v, %v", tc.action, tc.draft, j, err)
+		}
+	}
+	labeled := func(label, state string) []byte {
+		return []byte(`{"action":"labeled","label":{"name":"` + label + `"},"pull_request":{"number":7,"state":"` + state +
+			`","head":{"sha":"abc123"},"user":{"login":"Gari"}},"repository":{"full_name":"o/r"},"installation":{"id":42}}`)
+	}
+	if j, err := parseEvent("pull_request", labeled("Review:Deep", "open")); err != nil || j == nil || j.HeadSHA != "abc123" {
+		t.Errorf("adding review:deep should re-review the head: %+v, %v", j, err)
+	}
+	for _, tc := range [][2]string{{"bug", "open"}, {"review:deep", "closed"}} {
+		if j, _ := parseEvent("pull_request", labeled(tc[0], tc[1])); j != nil {
+			t.Errorf("label %q on a %s pull request: want no job, got %+v", tc[0], tc[1], j)
 		}
 	}
 	rerun := []byte(`{"action":"rerequested","check_run":{"name":"surveyor","head_sha":"def456","pull_requests":[{"number":9}]},"repository":{"full_name":"o/r"},"installation":{"id":1}}`)
@@ -255,7 +269,7 @@ func TestBuildReview(t *testing.T) {
 		{File: "a.go", Line: 1, Severity: review.SeverityNit, Summary: "a nit"},
 		{File: "c.go", Line: 3, Severity: review.SeverityPreExisting, Summary: "old bug"},
 	}}
-	body, comments := buildReview(res, diff)
+	body, comments := buildReview(res, diff, nil)
 	if len(comments) != 1 || comments[0].Path != "a.go" || comments[0].Line != 2 || comments[0].Side != "RIGHT" || !strings.Contains(comments[0].Body, "inline one") {
 		t.Errorf("comments = %+v; want only the in-diff blocking finding", comments)
 	}
@@ -267,9 +281,46 @@ func TestBuildReview(t *testing.T) {
 	if strings.Contains(body, "inline one") {
 		t.Error("an inline finding should not repeat in the body")
 	}
-	out := checkSummary(&review.Result{Coverage: review.Coverage{DiffTruncated: true}})
-	if out.Title != "Review incomplete: needs a human review" || !strings.Contains(out.Summary, "over the prompt cap") {
+	out := checkSummary(&review.Result{Coverage: review.Coverage{DiffTruncated: true}}, nil)
+	if out.Title != "Review incomplete: needs a human review" || !strings.Contains(out.Summary, "over the prompt cap") || strings.Contains(out.Summary, "Lane") {
 		t.Errorf("check output = %+v", out)
+	}
+	lane := &route.Decision{Lane: route.Deep, Reasons: []string{"label review:deep"}}
+	body, _ = buildReview(res, diff, lane)
+	out = checkSummary(res, lane)
+	for _, s := range []string{body, out.Summary} {
+		if !strings.Contains(s, "Lane: deep (label review:deep)") {
+			t.Errorf("the lane should be named:\n%s", s)
+		}
+	}
+}
+
+// route reads the routing config from the base commit; a broken config
+// is ignored with a reason rather than failing the review.
+func TestReviewerRoute(t *testing.T) {
+	config := "routing:\n  deep_paths: [pkg/models/**]\n"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/o/r/contents/.github/surveyor.yaml" || r.URL.Query().Get("ref") != "base1" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = io.WriteString(w, config)
+	}))
+	defer srv.Close()
+	rv := &Reviewer{}
+	src := &source.Client{BaseURL: srv.URL}
+	p := review.PullRequest{Repo: "o/r", BaseSHA: "base1", Diff: "diff --git a/pkg/models/a.go b/pkg/models/a.go\n--- a/pkg/models/a.go\n+++ b/pkg/models/a.go\n@@ -1 +1,2 @@\n x\n+y\n"}
+	d, err := rv.route(context.Background(), slog.Default(), src, p)
+	if err != nil || d.Lane != route.Deep {
+		t.Errorf("with the base config: %v, %v; want deep", d, err)
+	}
+	config = "routing: ["
+	if d, err := rv.route(context.Background(), slog.Default(), src, p); err != nil || d.Lane != route.Default || !strings.Contains(d.String(), "ignored .github/surveyor.yaml") {
+		t.Errorf("with a broken config: %v, %v; want default, noting the config was ignored", d, err)
+	}
+	p.BaseSHA = "other"
+	if d, err := rv.route(context.Background(), slog.Default(), src, p); err != nil || d.Lane != route.Default {
+		t.Errorf("with no config: %v, %v; want default", d, err)
 	}
 }
 
@@ -534,7 +585,7 @@ func TestPublishRefreshesToken(t *testing.T) {
 		tokens: map[int64]ghapp.Token{42: {Value: "stale", ExpiresAt: time.Now().Add(5 * time.Minute)}}}
 	diff := "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1 +1,2 @@\n x\n+y\n"
 	res := &review.Result{Findings: []review.Finding{{File: "a.go", Line: 2, Severity: review.SeverityImportant, Verdict: review.VerdictConfirmed, Summary: "s"}}}
-	if err := rv.publish(context.Background(), slog.Default(), Job{InstallationID: 42, Repo: "o/r", Number: 7, HeadSHA: "abc"}, 99, res, diff); err != nil {
+	if err := rv.publish(context.Background(), slog.Default(), Job{InstallationID: 42, Repo: "o/r", Number: 7, HeadSHA: "abc"}, 99, res, diff, nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(auths) != 2 || auths[0] != "Bearer fresh" || auths[1] != "Bearer fresh" {
@@ -545,7 +596,7 @@ func TestPublishRefreshesToken(t *testing.T) {
 func TestBuildReviewClean(t *testing.T) {
 	res := &review.Result{Refuted: []review.Finding{{Summary: "x"}}, Duration: 25 * time.Second}
 	res.Usage.CostUSD = 0.19
-	body, comments := buildReview(res, "")
+	body, comments := buildReview(res, "", nil)
 	if len(comments) != 0 {
 		t.Errorf("comments = %+v, want none", comments)
 	}

@@ -46,11 +46,12 @@ GitHub token from `GH_TOKEN`, `GITHUB_TOKEN` or `gh auth token`.
 - **A GitHub App served from GKE.** Webhooks in, reviews out. The App's
   private key lives in Secret Manager, never in GitHub Actions secrets, and
   models are reached on Vertex AI through Workload Identity.
-- **Claude reviews first.** Claude Sonnet handles most pull requests and
-  Claude Opus the risky or complex ones. Most go-steer code is written by
-  Gemini, and a reviewer from a different model family is less likely to
-  share the author's blind spots. Gemini 4 Neon gives an optional second
-  opinion, and Gemini can be the primary reviewer for orgs that prefer it.
+- **Two model families review each change.** Each pull request is routed
+  to a lane (docs/surveyor-app.md, "Routing"): Claude Sonnet plus a Gemini
+  4 Hydrogen pass for most pull requests, Claude Opus plus Gemini 4 Neon
+  for risky or large ones, and Sonnet alone for docs and tests. On the
+  replay harness a second model family finds defects that a second pass
+  on the same model misses.
 - **Deterministic checks run first.** surveyor reviews after the repo's
   static analysis passes, and reads those results so it doesn't repeat them.
 - **Code decides the verdict, not model text.** A finder pass proposes

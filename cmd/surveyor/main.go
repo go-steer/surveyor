@@ -58,8 +58,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 && args[0] == "serve" {
 		return serve(ctx, args[1:], stderr)
 	}
+	if len(args) > 0 && args[0] == "route" {
+		return routeCmd(ctx, args[1:], stdout, stderr)
+	}
 	if len(args) == 0 || args[0] != "review" {
-		_, _ = fmt.Fprintln(stderr, "usage: surveyor review --repo owner/name --pr N [flags]\n       surveyor serve [flags]")
+		_, _ = fmt.Fprintln(stderr, "usage: surveyor review --repo owner/name --pr N [flags]\n       surveyor route --repo owner/name [--config file] PR...\n       surveyor serve [flags]")
 		return 2
 	}
 	fs := flag.NewFlagSet("review", flag.ContinueOnError)

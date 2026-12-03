@@ -49,8 +49,9 @@ spec:
             - {name: SURVEYOR_RESULTS_BUCKET, value: go-steer-drydock-surveyor-results}
             - {name: SURVEYOR_PROJECT, value: go-steer-drydock}
             - {name: SURVEYOR_REGION, value: global}
-            - {name: SURVEYOR_MODEL, value: claude-sonnet-5-5}
-            - {name: SURVEYOR_FINDER_STYLE, value: lenses}
+            # Finder passes per lane: empty uses route.DefaultLanes (docs/surveyor-app.md, "Routing").
+            - {name: SURVEYOR_LANES, value: ""}
+            - {name: SURVEYOR_VERIFY_MODEL, value: claude-sonnet-5-5}
             - {name: SURVEYOR_WORKERS, value: "2"}
             - {name: SURVEYOR_MODCACHE, value: /cache/gomod}
             # Empty reviews everyone; a comma-separated list limits reviews to those authors.

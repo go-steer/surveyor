@@ -20,6 +20,7 @@ import (
 	"strings"
 
 	"github.com/go-steer/surveyor/internal/review"
+	"github.com/go-steer/surveyor/internal/route"
 )
 
 // diffLines maps each file in a unified diff to the new-side line numbers
@@ -65,7 +66,7 @@ const shadowNote = "**surveyor (shadow mode).** Its verdict is advisory and neve
 
 // buildReview renders a result as one COMMENT review: blocking findings
 // inline where the diff shows their line, everything else in the body.
-func buildReview(res *review.Result, diff string) (body string, comments []reviewComment) {
+func buildReview(res *review.Result, diff string, lane *route.Decision) (body string, comments []reviewComment) {
 	lines := diffLines(diff)
 	var inBody []review.Finding
 	for _, f := range res.Blocking() {
@@ -103,8 +104,8 @@ func buildReview(res *review.Result, diff string) (body string, comments []revie
 		}
 		b.WriteString("\n</details>\n")
 	}
-	fmt.Fprintf(&b, "\n<sub>%d candidate findings refuted by verification · $%.2f · %s</sub>\n",
-		len(res.Refuted), res.Usage.CostUSD, res.Duration.Round(1e9))
+	fmt.Fprintf(&b, "\n<sub>%s%d candidate findings refuted by verification · $%.2f · %s</sub>\n",
+		laneNote(lane, " · "), len(res.Refuted), res.Usage.CostUSD, res.Duration.Round(1e9))
 	return b.String(), comments
 }
 
@@ -125,15 +126,24 @@ func checkConclusion(res *review.Result) string {
 }
 
 // checkSummary is the `surveyor` check's output.
-func checkSummary(res *review.Result) checkOutput {
+func checkSummary(res *review.Result, lane *route.Decision) checkOutput {
 	title := fmt.Sprintf("Shadow: %s", outcomeWords(res.Outcome()))
 	if !res.Coverage.Complete() {
 		title = "Review incomplete: needs a human review"
 	}
-	s := fmt.Sprintf("%d blocking, %d pre-existing, %d nits; %d refuted by verification.%s\n\nCost $%.2f, %s.",
+	s := fmt.Sprintf("%d blocking, %d pre-existing, %d nits; %d refuted by verification.%s\n\n%sCost $%.2f, %s.",
 		len(res.Blocking()), len(res.PreExisting()), len(res.Nits()), len(res.Refuted),
-		coverageNote(res.Coverage), res.Usage.CostUSD, res.Duration.Round(1e9))
+		coverageNote(res.Coverage), laneNote(lane, ". "), res.Usage.CostUSD, res.Duration.Round(1e9))
 	return checkOutput{Title: title, Summary: s}
+}
+
+// laneNote names the review lane and why it was picked, followed by sep;
+// empty when the service doesn't route.
+func laneNote(lane *route.Decision, sep string) string {
+	if lane == nil {
+		return ""
+	}
+	return "Lane: " + lane.String() + sep
 }
 
 func outcomeWords(o review.Outcome) string {

@@ -29,20 +29,23 @@ import (
 	"golang.org/x/oauth2/google"
 
 	"github.com/go-steer/surveyor/internal/review"
+	"github.com/go-steer/surveyor/internal/route"
 )
 
 // Record is what the results history keeps per review: enough to compare
 // shadow-mode findings with what happened to the pull request later.
 type Record struct {
-	Repo       string         `json:"repo"`
-	Number     int            `json:"number"`
-	HeadSHA    string         `json:"head_sha"`
-	Author     string         `json:"author"`
-	Mode       string         `json:"mode"`
-	Outcome    review.Outcome `json:"outcome"`
-	Result     *review.Result `json:"result,omitempty"`
-	Error      string         `json:"error,omitempty"`
-	ReviewedAt time.Time      `json:"reviewed_at"`
+	Repo    string         `json:"repo"`
+	Number  int            `json:"number"`
+	HeadSHA string         `json:"head_sha"`
+	Author  string         `json:"author"`
+	Mode    string         `json:"mode"`
+	Outcome review.Outcome `json:"outcome"`
+	// Route is the lane the review ran in, when the service routes.
+	Route      *route.Decision `json:"route,omitempty"`
+	Result     *review.Result  `json:"result,omitempty"`
+	Error      string          `json:"error,omitempty"`
+	ReviewedAt time.Time       `json:"reviewed_at"`
 }
 
 // Store writes records to a GCS bucket as owner/name/<number>/<head>.json.

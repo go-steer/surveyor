@@ -7,6 +7,7 @@ require (
 	golang.org/x/oauth2 v0.38.0
 	google.golang.org/adk/v2 v2.6.0
 	google.golang.org/genai v1.79.1
+	gopkg.in/yaml.v3 v3.0.1
 )
 
 require (
@@ -58,7 +59,6 @@ require (
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260928230214-8a89bd6388cc // indirect
 	google.golang.org/grpc v1.84.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
-	gopkg.in/yaml.v3 v3.0.1 // indirect
 	gorm.io/gorm v1.31.2 // indirect
 	mvdan.cc/sh/v3 v3.13.1 // indirect
 	rsc.io/omap v1.2.0 // indirect

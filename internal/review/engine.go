@@ -41,6 +41,9 @@ type PullRequest struct {
 	BaseSHA string
 	HeadSHA string
 	Diff    string // unified diff, base...head
+	// Labels are the pull request's labels; routing reads them, the
+	// review doesn't.
+	Labels []string `json:",omitempty"`
 }
 
 // Input is everything one review needs.
@@ -75,6 +78,11 @@ type Options struct {
 	// FinderStyle is FinderStrict (the default) or FinderBroad; see
 	// prompts.go.
 	FinderStyle string
+	// Passes, when set, replace Finder, MoreFinders and FinderStyle: each
+	// pass runs its own model with its own style, so a review can mix,
+	// say, three lenses on one model with a single pass on another. The
+	// first pass's summary describes the change.
+	Passes []Pass
 	// FinderMaxSteps and VerifierMaxSteps cap model calls per agent.
 	// Defaults 60 and 25.
 	FinderMaxSteps, VerifierMaxSteps int
@@ -90,6 +98,42 @@ type Options struct {
 	Pricing  *pricing.Catalog
 	Backend  string
 	Backends map[string]string
+}
+
+// Pass is one finder model and the style it runs. A style with several
+// instructions (FinderLenses) runs one agent per instruction.
+type Pass struct {
+	Model adkmodel.LLM
+	Style string
+}
+
+// finderPasses expands opt into one (model, instruction) per finder agent.
+func finderPasses(opt Options) ([]finderPass, error) {
+	passes := opt.Passes
+	if len(passes) == 0 {
+		for _, m := range append([]adkmodel.LLM{opt.Finder}, opt.MoreFinders...) {
+			passes = append(passes, Pass{Model: m, Style: opt.FinderStyle})
+		}
+	}
+	var out []finderPass
+	for _, p := range passes {
+		if p.Model == nil {
+			return nil, errors.New("review: a finder pass has no model")
+		}
+		instructions, err := finderInstructions(p.Style)
+		if err != nil {
+			return nil, err
+		}
+		for _, ins := range instructions {
+			out = append(out, finderPass{p.Model, ins})
+		}
+	}
+	return out, nil
+}
+
+type finderPass struct {
+	model       adkmodel.LLM
+	instruction string
 }
 
 // Result is a finished review.
@@ -140,8 +184,8 @@ func (c Coverage) Complete() bool {
 // Review runs the finder over the change, then verifies each finding
 // independently.
 func Review(ctx context.Context, in Input, opt Options) (*Result, error) {
-	if opt.Finder == nil || opt.Verifier == nil {
-		return nil, errors.New("review: Finder and Verifier models are required")
+	if (opt.Finder == nil && len(opt.Passes) == 0) || opt.Verifier == nil {
+		return nil, errors.New("review: a finder (Finder or Passes) and a Verifier are required")
 	}
 	if in.Workdir == "" {
 		return nil, errors.New("review: Workdir is required")
@@ -151,20 +195,10 @@ func Review(ctx context.Context, in Input, opt Options) (*Result, error) {
 	tracker := usage.NewTracker()
 
 	sink := &findingSink{}
-	instructions, err := finderInstructions(opt.FinderStyle)
+	// One agent per finder model and instruction (a style can have several).
+	passes, err := finderPasses(opt)
 	if err != nil {
 		return nil, err
-	}
-	// One pass per finder model and instruction (a style can have several).
-	type pass struct {
-		model       adkmodel.LLM
-		instruction string
-	}
-	var passes []pass
-	for _, m := range append([]adkmodel.LLM{opt.Finder}, opt.MoreFinders...) {
-		for _, ins := range instructions {
-			passes = append(passes, pass{m, ins})
-		}
 	}
 	runs := make([]AgentRun, len(passes))
 	errs := make([]error, len(passes))
