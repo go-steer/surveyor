@@ -158,7 +158,17 @@ func (rc *Reconciler) reconcilePR(ctx context.Context, g *gh, inst int64, repo s
 			return 0, err
 		}
 		if !done {
-			why, j.Kind = "quiet after incremental reviews: final review", KindFinal
+			worth, skip, err := rc.Reviewer.finalWorth(ctx, rc.log(), g, pr.Number, repo, pr.Head.SHA)
+			if err != nil {
+				rc.releaseFinal(repo, pr.Number, pr.Head.SHA)
+				return 0, err
+			}
+			if worth {
+				why, j.Kind = "quiet after incremental reviews: final review", KindFinal
+			} else {
+				// The claim stays: this head is decided.
+				rc.log().Info("final review skipped", "repo", repo, "pr", pr.Number, "head", short(pr.Head.SHA), "why", skip)
+			}
 		}
 	}
 	if why != "" && rc.Server.EnqueueIfIdle(j) {

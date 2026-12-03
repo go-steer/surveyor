@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -56,6 +57,10 @@ type Reviewer struct {
 	// finds surveyor's earlier reviews for incremental re-reviews; empty
 	// reviews every head in full.
 	AppSlug string
+	// FinalMinLines is how many lines must change after a whole-change
+	// review before a quiet pull request gets a final review: 0 means
+	// DefaultFinalMinLines, negative always.
+	FinalMinLines int
 	// GitHubAPI overrides https://api.github.com (tests).
 	GitHubAPI string
 	Log       *slog.Logger
@@ -190,6 +195,13 @@ func (r *Reviewer) Run(ctx context.Context, j Job) (err error) {
 	if err != nil {
 		return err
 	}
+	if m.NoChange {
+		log.Info("no change since the last review", "repo", j.Repo, "pr", j.Number, "since", short(m.Since))
+		if checkID == 0 {
+			return nil
+		}
+		return g.finishCheck(ctx, j.Repo, checkID, "neutral", noChangeSummary(m))
+	}
 	rec.Result, rec.Outcome = res, res.Outcome()
 	return r.publish(ctx, log, j, checkID, res, p.Diff, m)
 }
@@ -221,6 +233,9 @@ type reviewMeta struct {
 	Since string // the earlier head, for an incremental review
 	Head  string
 	Lane  *route.Decision // nil when the service doesn't route
+	// NoChange marks an incremental review with nothing to review: the
+	// change's own patches are as they were at Since.
+	NoChange bool
 }
 
 // attempt fetches, plans (full or incremental), routes, checks out and
@@ -246,11 +261,15 @@ func (r *Reviewer) attempt(ctx context.Context, log *slog.Logger, j Job) (*revie
 		m.Kind = KindFinal
 	case inc != nil:
 		m.Kind, m.Since = KindIncremental, inc.SinceSHA
+		if inc.Diff == "" {
+			m.NoChange = true // a rebase that left the change alone
+			return nil, p, m, nil
+		}
 	}
 	opt := r.Options
 	opt.Finder, opt.Verifier = r.Finder, r.Verifier
 	if r.Lanes != nil {
-		d, err := r.laneFor(ctx, log, src, p, m.Kind, inc)
+		d, err := r.laneFor(ctx, log, g, src, p, m.Kind, inc)
 		if err != nil {
 			return nil, p, m, err
 		}
@@ -278,11 +297,16 @@ func (r *Reviewer) attempt(ctx context.Context, log *slog.Logger, j Job) (*revie
 	return res, p, m, err
 }
 
-// plan decides whether the job's head can be reviewed incrementally: the
-// pull request has an earlier surveyor review whose head is an ancestor
-// of this one. A forced full review (a check re-run, the deep label), a
-// final review, a first review, a force-push or a rebase reviews the
-// whole change (nil).
+// plan decides whether the job's head can be reviewed incrementally,
+// against the pull request's latest surveyor review. What changed is
+// judged by the change's own patches (route.Changed), so a rebase, a
+// force-push or a merge from the base branch doesn't force a full review,
+// and one that changes nothing in the change itself leaves nothing to
+// review: an Incremental with an empty Diff. So does a head surveyor
+// already reviewed (a reopened pull request, an interrupted check whose
+// review was posted). A forced full review (a check re-run, the deep
+// label), a final review, a first review, or an earlier head GitHub no
+// longer has reviews the whole change (nil).
 func (r *Reviewer) plan(ctx context.Context, g *gh, src *source.Client, j Job, p review.PullRequest) (*review.Incremental, error) {
 	if j.Kind != "" || r.AppSlug == "" {
 		return nil, nil
@@ -295,29 +319,91 @@ func (r *Reviewer) plan(ctx context.Context, g *gh, src *source.Client, j Job, p
 		return nil, nil
 	}
 	last := reviews[len(reviews)-1]
-	if last.CommitID == "" || last.CommitID == p.HeadSHA {
+	if last.CommitID == "" {
 		return nil, nil
 	}
-	status, diff, err := src.Compare(ctx, j.Repo, last.CommitID, p.HeadSHA)
+	if last.CommitID == p.HeadSHA {
+		return &review.Incremental{SinceSHA: last.CommitID}, nil
+	}
+	ch, err := changedSince(ctx, src, p, last.CommitID)
+	if gone(err) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, fmt.Errorf("comparing with the last reviewed head: %w", err)
 	}
-	if status != "ahead" || strings.TrimSpace(diff) == "" {
+	inc := &review.Incremental{SinceSHA: last.CommitID, Diff: ch.Diff, Rebased: true}
+	if ch.Empty() {
+		return inc, nil
+	}
+	// When the new commits follow the reviewed head and merge nothing in,
+	// show just their changes to those files, dropped files included.
+	// Otherwise (a rebase, a force-push, a merge from the base branch)
+	// show the changed files' whole current changes: commits from
+	// elsewhere would mix into the new commits' diff. A file the change
+	// dropped has no current change to show, so then review in full.
+	if cmp, err := src.Compare(ctx, j.Repo, last.CommitID, p.HeadSHA); err == nil && cmp.Status == "ahead" && !cmp.Merge {
+		inc.Diff, inc.Rebased = pickFiles(cmp.Diff, ch), false
+	} else if len(ch.Dropped) > 0 {
 		return nil, nil
+	}
+	if inc.Diff == "" {
+		return nil, nil // changed, but no diff to show
 	}
 	threads, err := g.appThreads(ctx, j.Repo, j.Number, r.AppSlug)
 	if err != nil {
 		return nil, fmt.Errorf("reading earlier review threads: %w", err)
 	}
-	return &review.Incremental{SinceSHA: last.CommitID, Diff: diff, Prior: renderPrior(reviews, threads)}, nil
+	inc.Prior = renderPrior(reviews, threads)
+	return inc, nil
+}
+
+// changedSince is how p's change differs from the change as it stood at
+// commit since (route.Changed).
+func changedSince(ctx context.Context, src *source.Client, p review.PullRequest, since string) (route.Interdiff, error) {
+	before, err := src.Diff(ctx, p.Repo, p.BaseSHA, since)
+	if err != nil {
+		return route.Interdiff{}, err
+	}
+	return route.Changed(before, p.Diff), nil
+}
+
+// pickFiles is the new commits' diff (step) cut to the changed and
+// dropped files; a changed file the step lacks keeps its whole current
+// change.
+func pickFiles(step string, ch route.Interdiff) string {
+	steps := map[string]string{}
+	for _, f := range route.SplitDiff(step) {
+		steps[f.Path] = f.Text
+	}
+	var b strings.Builder
+	for _, f := range route.SplitDiff(ch.Diff) {
+		if t, ok := steps[f.Path]; ok {
+			b.WriteString(t)
+		} else {
+			b.WriteString(f.Text)
+		}
+	}
+	for _, p := range ch.Dropped {
+		b.WriteString(steps[p])
+	}
+	return b.String()
+}
+
+// gone reports whether GitHub can't produce a diff: an earlier head it no
+// longer has (404), or a diff too large to serve (406, 422).
+func gone(err error) bool {
+	var he *source.HTTPError
+	return errors.As(err, &he) && (he.Status == http.StatusNotFound || he.Status == http.StatusNotAcceptable || he.Status == http.StatusUnprocessableEntity)
 }
 
 // laneFor routes a review by its kind. A full review routes the whole
-// change. An incremental review routes only the new commits, and never
-// runs deep: deep reviews belong to full reviews, so a busy pull request
-// doesn't pay for one per push. A final review of a default-lane change
-// runs deep, for a different set of models than the first review had.
-func (r *Reviewer) laneFor(ctx context.Context, log *slog.Logger, src *source.Client, p review.PullRequest, kind string, inc *review.Incremental) (route.Decision, error) {
+// change. An incremental review routes only what changed, and never runs
+// deep: deep reviews belong to whole-change reviews, so a busy pull
+// request doesn't pay for one per push. A final review routes what
+// changed since the last whole-change review: deep only when that
+// touches a sensitive path or is large, else default.
+func (r *Reviewer) laneFor(ctx context.Context, log *slog.Logger, g *gh, src *source.Client, p review.PullRequest, kind string, inc *review.Incremental) (route.Decision, error) {
 	switch kind {
 	case KindIncremental:
 		q := p
@@ -329,14 +415,102 @@ func (r *Reviewer) laneFor(ctx context.Context, log *slog.Logger, src *source.Cl
 		}
 		return d, err
 	case KindFinal:
-		d, err := r.route(ctx, log, src, p)
-		if err == nil && d.Lane == route.Default {
-			d.Lane = route.Deep
-			d.Reasons = append(d.Reasons, "the final review of a default-lane change runs deep")
+		d, err := r.finalRoute(ctx, log, g, src, p)
+		if err == nil && d.Lane == route.Light {
+			d.Lane = route.Default
 		}
 		return d, err
 	}
 	return r.route(ctx, log, src, p)
+}
+
+// finalRoute routes what changed since the pull request's last
+// whole-change review (routeSince).
+func (r *Reviewer) finalRoute(ctx context.Context, log *slog.Logger, g *gh, src *source.Client, p review.PullRequest) (route.Decision, error) {
+	whole, err := r.lastWhole(ctx, g, p.Repo, p.Number)
+	if err != nil {
+		return route.Decision{}, err
+	}
+	return r.routeSince(ctx, log, src, p, whole)
+}
+
+// lastWhole is the head of the pull request's last whole-change (full or
+// final) surveyor review, or "".
+func (r *Reviewer) lastWhole(ctx context.Context, g *gh, repo string, number int) (string, error) {
+	reviews, err := g.appReviews(ctx, repo, number, r.AppSlug)
+	if err != nil {
+		return "", fmt.Errorf("listing earlier reviews: %w", err)
+	}
+	whole := ""
+	for _, rv := range reviews {
+		if (rv.Kind == KindFull || rv.Kind == KindFinal) && rv.CommitID != "" {
+			whole = rv.CommitID
+		}
+	}
+	return whole, nil
+}
+
+// routeSince routes what changed in p since its change at commit whole;
+// with no such commit, or one GitHub no longer has, the whole change. Its
+// Lines say how much changed.
+func (r *Reviewer) routeSince(ctx context.Context, log *slog.Logger, src *source.Client, p review.PullRequest, whole string) (route.Decision, error) {
+	if whole == "" {
+		return r.route(ctx, log, src, p)
+	}
+	ch, err := changedSince(ctx, src, p, whole)
+	if gone(err) {
+		return r.route(ctx, log, src, p)
+	}
+	if err != nil {
+		return route.Decision{}, fmt.Errorf("comparing with the last whole review: %w", err)
+	}
+	// Route the lines that changed since, not the changed files' whole
+	// patches: one line added to a long patch is one line.
+	q := p
+	q.Diff, q.Labels = ch.Delta, nil
+	d, err := r.route(ctx, log, src, q)
+	d.Reasons = append([]string{fmt.Sprintf("final review; %d lines changed since the whole-change review of %s", d.Lines, short(whole))}, d.Reasons...)
+	return d, err
+}
+
+// DefaultFinalMinLines is how many lines (outside docs, tests and
+// generated files) must change after a whole-change review before a quiet
+// pull request gets a final review.
+const DefaultFinalMinLines = 50
+
+// finalWorth decides whether a quiet pull request's head gets its final
+// review: only when enough changed since its last whole-change review.
+// Smaller changes had their incremental reviews. The reason says why not.
+func (r *Reviewer) finalWorth(ctx context.Context, log *slog.Logger, g *gh, number int, repo, head string) (bool, string, error) {
+	min := r.FinalMinLines
+	if min == 0 {
+		min = DefaultFinalMinLines
+	}
+	if min < 0 {
+		return true, "", nil
+	}
+	whole, err := r.lastWhole(ctx, g, repo, number)
+	switch {
+	case err != nil:
+		return false, "", err
+	case whole == "":
+		return true, "", nil
+	case whole == head:
+		return false, "this head already had a whole-change review", nil
+	}
+	src := &source.Client{Token: g.token, BaseURL: r.GitHubAPI}
+	p, err := src.FetchPRAt(ctx, repo, number, head)
+	if err != nil {
+		return false, "", err
+	}
+	d, err := r.routeSince(ctx, log, src, p, whole)
+	if err != nil {
+		return false, "", err
+	}
+	if d.Lines < min {
+		return false, fmt.Sprintf("%d lines changed since the last whole-change review, under %d", d.Lines, min), nil
+	}
+	return true, "", nil
 }
 
 // route picks the pull request's lane, with the routing config from its

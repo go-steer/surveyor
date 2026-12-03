@@ -165,32 +165,66 @@ func (c *Client) get(ctx context.Context, path, accept string) ([]byte, error) {
 	return body, nil
 }
 
-// Compare returns how head relates to base ("ahead", "behind",
-// "diverged" or "identical") and, when head is ahead, the diff
-// base...head. A force-push or rebase leaves an earlier head diverged.
-func (c *Client) Compare(ctx context.Context, repo, base, head string) (status, diff string, err error) {
+// Comparison is how head relates to base.
+type Comparison struct {
+	// Status is "ahead", "behind", "diverged" or "identical". A
+	// force-push or rebase leaves an earlier head diverged.
+	Status string
+	// Merge reports whether a commit after base merges another (say, the
+	// base branch), so Diff may hold changes from elsewhere. With 100
+	// commits or more, too many to check on one page, it is true.
+	Merge bool
+	// Diff is base...head, when head is ahead.
+	Diff string
+}
+
+// Compare says how head relates to base.
+func (c *Client) Compare(ctx context.Context, repo, base, head string) (Comparison, error) {
 	if !repoName.MatchString(repo) {
-		return "", "", fmt.Errorf("source: %q is not owner/name", repo)
+		return Comparison{}, fmt.Errorf("source: %q is not owner/name", repo)
 	}
 	if !shaRE.MatchString(base) || !shaRE.MatchString(head) {
-		return "", "", fmt.Errorf("source: compare %q...%q: not commit SHAs", base, head)
+		return Comparison{}, fmt.Errorf("source: compare %q...%q: not commit SHAs", base, head)
 	}
 	path := fmt.Sprintf("/repos/%s/compare/%s...%s", repo, base, head)
-	raw, err := c.get(ctx, path+"?per_page=1", "application/vnd.github+json")
+	raw, err := c.get(ctx, path+"?per_page=100", "application/vnd.github+json")
 	if err != nil {
-		return "", "", err
+		return Comparison{}, err
 	}
 	var meta struct {
-		Status string `json:"status"`
+		Status  string `json:"status"`
+		Commits []struct {
+			Parents []struct{} `json:"parents"`
+		} `json:"commits"`
 	}
 	if err := json.Unmarshal(raw, &meta); err != nil {
-		return "", "", fmt.Errorf("source: decode %s: %w", path, err)
+		return Comparison{}, fmt.Errorf("source: decode %s: %w", path, err)
+	}
+	cmp := Comparison{Status: meta.Status, Merge: len(meta.Commits) >= 100}
+	for _, c := range meta.Commits {
+		cmp.Merge = cmp.Merge || len(c.Parents) > 1
 	}
 	if meta.Status != "ahead" {
-		return meta.Status, "", nil
+		return cmp, nil
 	}
 	d, err := c.get(ctx, path, "application/vnd.github.diff")
-	return meta.Status, string(d), err
+	cmp.Diff = string(d)
+	return cmp, err
+}
+
+// Diff returns the diff base...head whatever their relation: head's
+// changes since the merge base. With a pull request's current base it
+// is the change as it stood at an earlier head, even one a force-push
+// replaced, while GitHub still has it.
+func (c *Client) Diff(ctx context.Context, repo, base, head string) (string, error) {
+	if !repoName.MatchString(repo) {
+		return "", fmt.Errorf("source: %q is not owner/name", repo)
+	}
+	if !shaRE.MatchString(base) || !shaRE.MatchString(head) {
+		return "", fmt.Errorf("source: diff %q...%q: not commit SHAs", base, head)
+	}
+	d, err := c.get(ctx, fmt.Sprintf("/repos/%s/compare/%s...%s", repo, base, head), "application/vnd.github.diff")
+	return string(d), err
 }
 
 // HTTPError is a GitHub API response other than 200 OK.
