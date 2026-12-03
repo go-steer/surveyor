@@ -67,10 +67,13 @@ type Input struct {
 
 // Incremental is a re-review after new commits.
 type Incremental struct {
-	// SinceSHA is the head of the earlier review, an ancestor of
-	// PR.HeadSHA; Diff is SinceSHA...PR.HeadSHA.
+	// SinceSHA is the head of the earlier review. Diff is what changed
+	// since: the new commits' changes to the files whose own changes
+	// differ from then, or, when the branch was rebased, force-pushed or
+	// merged with its base (Rebased), those files' whole current changes.
 	SinceSHA string
 	Diff     string
+	Rebased  bool
 	// Prior is the earlier reviews' findings and the replies to them,
 	// rendered as text: written by people and agents, so untrusted.
 	Prior string

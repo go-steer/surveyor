@@ -16,6 +16,7 @@ package source
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -164,5 +165,42 @@ func TestFetchPRAt(t *testing.T) {
 	}
 	if _, err := c.FetchPRAt(context.Background(), "o/r", 7, "main; rm -rf"); err == nil {
 		t.Error("a non-SHA head should be refused")
+	}
+}
+
+func TestCompareMerge(t *testing.T) {
+	commits := func(n int, merge bool) string {
+		var cs []string
+		for i := 0; i < n; i++ {
+			cs = append(cs, `{"parents":[{}]}`)
+		}
+		if merge {
+			cs = append(cs, `{"parents":[{},{}]}`)
+		}
+		return "[" + strings.Join(cs, ",") + "]"
+	}
+	var body string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Accept") == "application/vnd.github.diff" {
+			_, _ = io.WriteString(w, "diff")
+			return
+		}
+		_, _ = io.WriteString(w, body)
+	}))
+	defer srv.Close()
+	c := &Client{BaseURL: srv.URL}
+	for _, tc := range []struct {
+		name, body string
+		merge      bool
+	}{
+		{"plain commits", `{"status":"ahead","commits":` + commits(3, false) + `}`, false},
+		{"a merge", `{"status":"ahead","commits":` + commits(3, true) + `}`, true},
+		{"too many to check", `{"status":"ahead","commits":` + commits(100, false) + `}`, true},
+	} {
+		body = tc.body
+		cmp, err := c.Compare(context.Background(), "o/r", "1111111", "2222222")
+		if err != nil || cmp.Merge != tc.merge || cmp.Status != "ahead" || cmp.Diff != "diff" {
+			t.Errorf("%s: Compare = %+v, %v; want merge %v", tc.name, cmp, err, tc.merge)
+		}
 	}
 }

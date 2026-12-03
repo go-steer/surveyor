@@ -55,6 +55,9 @@ func finderPrompt(in Input, maxDiff int) string {
 func incrementalPart(b *strings.Builder, in Input, maxDiff int) {
 	inc := in.Incremental
 	fmt.Fprintf(b, "This pull request was already reviewed at commit %s. Review only what changed since then, in the diff below; the rest of the pull request was reviewed before and is context (read it as needed). A defect in older code counts only if the new commits cause or expose it.\n\n", inc.SinceSHA)
+	if inc.Rebased {
+		b.WriteString("The branch was rebased, force-pushed or merged with its base since that review, so the diff below is the whole current change to each file whose changes differ from what was reviewed. Parts of those files may be unchanged since the review; focus on what is new.\n\n")
+	}
 	if len(inc.Diff) <= maxDiff {
 		block(b, "diff_since_last_review", inc.Diff)
 	} else {

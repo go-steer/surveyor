@@ -161,6 +161,18 @@ func checkSummary(res *review.Result, m reviewMeta) checkOutput {
 	return checkOutput{Title: title, Summary: s}
 }
 
+// noChangeSummary is the check output of a head whose change is the same
+// as at the last review: a rebase, a force-push or a merge from the base
+// branch that left the change's own lines alone.
+func noChangeSummary(m reviewMeta) checkOutput {
+	why := fmt.Sprintf("The change is the same as at %s, which surveyor already reviewed: the branch was rebased, force-pushed or merged with its base without touching the change's own lines.", short(m.Since))
+	if m.Since == m.Head {
+		why = "surveyor already reviewed this commit."
+	}
+	return checkOutput{Title: "Shadow: no change since the last review",
+		Summary: why + " Nothing new to review; re-run this check for a fresh full review.\n" + marker(KindIncremental, m.Head)}
+}
+
 // laneNote names the review lane and why it was picked, followed by sep;
 // empty when the service doesn't route.
 func laneNote(lane *route.Decision, sep string) string {

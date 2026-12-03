@@ -317,24 +317,44 @@ Re-reviews now work in three steps:
   pushes is reviewed once, at its last head. Opening a PR waits too;
   marking it ready for review, re-running the check and adding
   `review:deep` start at once.
-- **Later pushes are reviewed incrementally.** When surveyor has already
-  reviewed an ancestor of the new head, the finders review only the
-  commits since then, with the rest of the change as context. They also
-  read surveyor's earlier findings and every reply to them, and don't
-  report a finding again that was fixed, answered or declined. Incremental
-  reviews route only the new commits and never run deep.
-  - A force-push or rebase (the old head is no longer an ancestor), a
-    check re-run, or adding `review:deep` reviews the whole change.
+- **Later pushes are reviewed incrementally.** The finders review only
+  what changed since surveyor's last review, with the rest of the change
+  as context. They also read surveyor's earlier findings and every reply
+  to them, and don't report a finding again that was fixed, answered or
+  declined. Incremental reviews route only what changed and never run
+  deep.
+  - What changed is judged file by file, on the change's own hunks (added,
+    removed and context lines, and each hunk's enclosing function, but not
+    line numbers or blob hashes): the change now against the change as it
+    stood at the last reviewed head, each against its own base. A rebase,
+    a force-push or a merge from the base branch therefore doesn't force a
+    full review, and what a merge brings in isn't reviewed. An edit moved
+    elsewhere, or base changes right next to one, count as changed.
+  - When the new commits follow the reviewed head, the finders see just
+    their changes to those files; after a rebase or force-push, those
+    files' whole current changes.
+  - A rebase that leaves the change's own lines alone has nothing to
+    review, and neither has a head surveyor already reviewed (a reopened
+    PR, say): the check ends neutral ("no change since the last review")
+    without running a model or posting a review. #1655 paid for two full
+    deep reviews of an already-reviewed head ($11 each) before this.
+  - A check re-run, adding `review:deep`, or an earlier head GitHub no
+    longer has reviews the whole change.
   - The history comes from the PR itself: each review ends with a hidden
     `<!-- surveyor kind=... head=... -->` marker, so a restart loses
     nothing. A surveyor review without a marker counts as full.
-- **A quiet PR gets one final full review.** When the latest review of a
-  PR was incremental and its head hasn't changed for `SURVEYOR_QUIET_AFTER`
-  (default 30m), the reconciler queues one fresh full review of the whole
-  change. A default-lane change gets the deep lane for it (Opus and Neon),
-  a different set of models from its first review. The final review posts
-  no check run, so it never holds up a PR that is ready to merge; its
-  blocking findings are review threads as usual.
+- **A quiet PR that changed enough gets one final full review.** When the
+  latest review of a PR was incremental and its head hasn't changed for
+  `SURVEYOR_QUIET_AFTER` (default 30m), the reconciler looks at what
+  changed since the last whole-change (full or final) review. If at least
+  `SURVEYOR_FINAL_MIN_LINES` (default 50) lines changed outside docs,
+  tests and generated files, it queues one fresh full review of the whole
+  change; smaller changes had their incremental reviews, and the skip is
+  logged. The final review routes what changed since the last whole
+  review: deep when that touches a sensitive path or is large, otherwise
+  default. Changed lines are counted with an order-aware line diff, so
+  one line added to a long patch is one line. It posts no check run, so it never holds up a PR that is ready
+  to merge; its blocking findings are review threads as usual.
 
 Why the final review: on #1646 and #1647, 16 of the 28 new blocking
 findings in later full reviews were in code an earlier review had already
@@ -342,6 +362,12 @@ seen, because a review samples (each run reads the change differently and
 stops after a handful of findings). Incremental reviews would lose those;
 one deliberate fresh look per PR recovers them, at the point where it
 matters, instead of one per push.
+
+Why the limits: in the first three days of incremental reviews on
+core-agent (from 2026-11-30), five rebases each forced a full deep review
+($7–22 each), and final reviews averaged $15, always deep, including a
+second final on #1655 after a small push and finals after incremental
+reviews of a few lines.
 
 ## Fault tolerance
 
