@@ -269,19 +269,34 @@ func TestBuildReview(t *testing.T) {
 	res := &review.Result{Findings: []review.Finding{
 		{File: "a.go", Line: 2, Severity: review.SeverityImportant, Verdict: review.VerdictConfirmed, Summary: "inline one", FailureScenario: "f"},
 		{File: "b.go", Line: 9, Severity: review.SeverityImportant, Verdict: review.VerdictPlausible, Summary: "outside the diff", FailureScenario: "g"},
+		{File: "a.go", Line: 40, Severity: review.SeverityImportant, Verdict: review.VerdictConfirmed, Summary: "unchanged line", FailureScenario: "h"},
 		{File: "a.go", Line: 1, Severity: review.SeverityNit, Summary: "a nit"},
 		{File: "c.go", Line: 3, Severity: review.SeverityPreExisting, Summary: "old bug"},
 	}}
 	body, comments := buildReview(res, diff, reviewMeta{})
-	if len(comments) != 1 || comments[0].Path != "a.go" || comments[0].Line != 2 || comments[0].Side != "RIGHT" || !strings.Contains(comments[0].Body, "inline one") {
-		t.Errorf("comments = %+v; want only the in-diff blocking finding", comments)
+	if len(comments) != 2 || comments[0].Path != "a.go" || comments[0].Line != 2 || comments[0].Side != "RIGHT" || !strings.Contains(comments[0].Body, "inline one") {
+		t.Errorf("comments = %+v; want the in-diff blocking finding first", comments)
 	}
-	for _, want := range []string{"shadow mode", "would request changes", "Blocking, outside the diff", "`b.go:9`", "Pre-existing", "old bug", "Nits (1)", "a nit"} {
+	// A finding on an unchanged line of a changed file is still a thread,
+	// on the nearest line the diff shows (a.go shows lines 1-3).
+	if len(comments) == 2 && (comments[1].Line != 3 || !strings.Contains(comments[1].Body, "About line 40") || !strings.Contains(comments[1].Body, "unchanged line")) {
+		t.Errorf("unchanged-line finding = %+v; want a thread on line 3 naming line 40", comments[1])
+	}
+	for _, want := range []string{"shadow mode", "would request changes", "Blocking, in files this change doesn't touch", "`b.go:9`", "Pre-existing", "old bug", "Nits (1)", "a nit"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("review body lacks %q:\n%s", want, body)
 		}
 	}
-	if strings.Contains(body, "inline one") {
+	if len(comments) == 2 && !strings.HasPrefix(comments[1].Body, "**unchanged line**") {
+		t.Errorf("a thread's first line is its finding (incremental reviews read it as the headline): %q", comments[1].Body)
+	}
+	if at, ok := nearestLine(map[int]bool{10: true, 20: true}, 15); !ok || at != 10 {
+		t.Errorf("nearestLine tie = %d, %v; want the earlier line", at, ok)
+	}
+	if _, ok := nearestLine(nil, 5); ok {
+		t.Error("a file with no commentable lines has no nearest line")
+	}
+	if strings.Contains(body, "inline one") || strings.Contains(body, "unchanged line") {
 		t.Error("an inline finding should not repeat in the body")
 	}
 	out := checkSummary(&review.Result{Coverage: review.Coverage{DiffTruncated: true}}, reviewMeta{})
