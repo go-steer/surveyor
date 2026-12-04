@@ -64,6 +64,22 @@ func diffLines(diff string) map[string]map[int]bool {
 // shadowNote opens every shadow-mode review so readers know it is advisory.
 const shadowNote = "**surveyor (shadow mode).** Its verdict is advisory and never blocks a merge. Inline comments are review threads like any other: fix the finding or answer it, then resolve the thread (repositories that require conversation resolution block the merge until every thread is resolved). Findings were checked by a second pass before posting."
 
+// enforceNote opens every enforce-mode review.
+const enforceNote = "**surveyor review.** Blocking findings are inline threads, and the `surveyor` check fails while any is open: fix the finding, or reply with why it doesn't apply, then resolve the thread. Findings were checked by a second pass before posting."
+
+// enforcedWords is an enforce-mode review's outcome.
+func enforcedWords(res *review.Result) string {
+	switch n := len(res.Blocking()); {
+	case !res.Coverage.Complete():
+		return "incomplete review: the check fails until a re-run or a human review"
+	case n == 1:
+		return "1 blocking finding"
+	case n > 1:
+		return fmt.Sprintf("%d blocking findings", n)
+	}
+	return "no blocking findings"
+}
+
 // buildReview renders a result as one COMMENT review: each blocking
 // finding as an inline thread, everything else in the body. A finding on
 // a line the diff doesn't show sits on the nearest line it does show in
@@ -74,15 +90,23 @@ const shadowNote = "**surveyor (shadow mode).** Its verdict is advisory and neve
 func buildReview(res *review.Result, diff string, m reviewMeta) (body string, comments []reviewComment) {
 	lines := diffLines(diff)
 	var inBody []review.Finding
+	// In enforce mode a blocking thread is tagged, so the gate can count
+	// it; shadow-mode threads stay untagged and never gate.
+	tag := func(body string) string {
+		if m.Enforce {
+			return body + "\n" + blockingMarker
+		}
+		return body
+	}
 	for _, f := range res.Blocking() {
 		switch at, ok := nearestLine(lines[f.File], f.Line); {
 		case !ok:
 			inBody = append(inBody, f)
 		case at == f.Line:
-			comments = append(comments, reviewComment{Path: f.File, Line: f.Line, Side: "RIGHT", Body: findingText(f)})
+			comments = append(comments, reviewComment{Path: f.File, Line: f.Line, Side: "RIGHT", Body: tag(findingText(f))})
 		default:
 			comments = append(comments, reviewComment{Path: f.File, Line: at, Side: "RIGHT",
-				Body: fmt.Sprintf("%s\n\n_About line %d, which this change doesn't show: the comment sits on the nearest line it does._", findingText(f), f.Line)})
+				Body: tag(fmt.Sprintf("%s\n\n_About line %d, which this change doesn't show: the comment sits on the nearest line it does._", findingText(f), f.Line))})
 		}
 	}
 	// Should-fix findings are threads too, marked as not blocking: real
@@ -96,14 +120,22 @@ func buildReview(res *review.Result, diff string, m reviewMeta) (body string, co
 		}
 	}
 	var b strings.Builder
-	b.WriteString(shadowNote + "\n\n")
+	if m.Enforce {
+		b.WriteString(enforceNote + "\n\n")
+	} else {
+		b.WriteString(shadowNote + "\n\n")
+	}
 	if k := kindNote(m); k != "" {
 		b.WriteString(k + "\n\n")
 	}
 	if len(res.Findings) == 0 {
 		b.WriteString("No findings. ")
 	}
-	fmt.Fprintf(&b, "Outcome if enforced: **%s**.%s\n\n", outcomeWords(res.Outcome()), coverageNote(res.Coverage))
+	if m.Enforce {
+		fmt.Fprintf(&b, "Outcome: **%s**.%s\n\n", enforcedWords(res), coverageNote(res.Coverage))
+	} else {
+		fmt.Fprintf(&b, "Outcome if enforced: **%s**.%s\n\n", outcomeWords(res.Outcome()), coverageNote(res.Coverage))
+	}
 
 	if len(inBody) > 0 {
 		b.WriteString("### Blocking, in files this change doesn't touch\n\n")

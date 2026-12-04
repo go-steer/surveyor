@@ -113,64 +113,76 @@ type threadComment struct {
 	Body   string
 }
 
-const threadsQuery = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100){nodes{isResolved path line originalLine comments(first:30){nodes{author{login} body}}}}}}}`
+const threadsQuery = `query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{isResolved path line originalLine comments(first:30){nodes{author{login} body}}}}}}}`
 
 // appThreads lists the review threads the App started on a pull request,
 // with every reply.
 func (g *gh) appThreads(ctx context.Context, repo string, number int, slug string) ([]thread, error) {
 	owner, name, _ := strings.Cut(repo, "/")
-	var out struct {
-		Data struct {
-			Repository struct {
-				PullRequest struct {
-					ReviewThreads struct {
-						Nodes []struct {
-							IsResolved   bool   `json:"isResolved"`
-							Path         string `json:"path"`
-							Line         int    `json:"line"`
-							OriginalLine int    `json:"originalLine"`
-							Comments     struct {
-								Nodes []struct {
-									Author struct {
-										Login string `json:"login"`
-									} `json:"author"`
-									Body string `json:"body"`
-								} `json:"nodes"`
-							} `json:"comments"`
-						} `json:"nodes"`
-					} `json:"reviewThreads"`
-				} `json:"pullRequest"`
-			} `json:"repository"`
-		} `json:"data"`
-		Errors []struct {
-			Message string `json:"message"`
-		} `json:"errors"`
-	}
-	err := g.do(ctx, http.MethodPost, "/graphql", map[string]any{
-		"query": threadsQuery, "variables": map[string]any{"owner": owner, "name": name, "number": number},
-	}, &out)
-	if err != nil {
-		return nil, err
-	}
-	if len(out.Errors) > 0 {
-		return nil, fmt.Errorf("github: review threads: %s", out.Errors[0].Message)
-	}
 	var threads []thread
-	for _, n := range out.Data.Repository.PullRequest.ReviewThreads.Nodes {
-		cs := n.Comments.Nodes
-		if len(cs) == 0 || !isApp(cs[0].Author.Login, slug) {
-			continue
+	var after *string
+	for {
+		var out struct {
+			Data struct {
+				Repository struct {
+					PullRequest struct {
+						ReviewThreads struct {
+							PageInfo struct {
+								HasNextPage bool   `json:"hasNextPage"`
+								EndCursor   string `json:"endCursor"`
+							} `json:"pageInfo"`
+							Nodes []struct {
+								IsResolved   bool   `json:"isResolved"`
+								Path         string `json:"path"`
+								Line         int    `json:"line"`
+								OriginalLine int    `json:"originalLine"`
+								Comments     struct {
+									Nodes []struct {
+										Author struct {
+											Login string `json:"login"`
+										} `json:"author"`
+										Body string `json:"body"`
+									} `json:"nodes"`
+								} `json:"comments"`
+							} `json:"nodes"`
+						} `json:"reviewThreads"`
+					} `json:"pullRequest"`
+				} `json:"repository"`
+			} `json:"data"`
+			Errors []struct {
+				Message string `json:"message"`
+			} `json:"errors"`
 		}
-		t := thread{Path: n.Path, Line: n.Line, Resolved: n.IsResolved}
-		if t.Line == 0 {
-			t.Line = n.OriginalLine // outdated: the line no longer exists
+		err := g.do(ctx, http.MethodPost, "/graphql", map[string]any{
+			"query": threadsQuery, "variables": map[string]any{"owner": owner, "name": name, "number": number, "after": after},
+		}, &out)
+		if err != nil {
+			return nil, err
 		}
-		for _, c := range cs {
-			t.Comments = append(t.Comments, threadComment{Author: c.Author.Login, Body: c.Body})
+		if len(out.Errors) > 0 {
+			return nil, fmt.Errorf("github: review threads: %s", out.Errors[0].Message)
 		}
-		threads = append(threads, t)
+		rt := out.Data.Repository.PullRequest.ReviewThreads
+		for _, n := range rt.Nodes {
+			cs := n.Comments.Nodes
+			if len(cs) == 0 || !isApp(cs[0].Author.Login, slug) {
+				continue
+			}
+			t := thread{Path: n.Path, Line: n.Line, Resolved: n.IsResolved}
+			if t.Line == 0 {
+				t.Line = n.OriginalLine // outdated: the line no longer exists
+			}
+			for _, c := range cs {
+				t.Comments = append(t.Comments, threadComment{Author: c.Author.Login, Body: c.Body})
+			}
+			threads = append(threads, t)
+		}
+		if !rt.PageInfo.HasNextPage || rt.PageInfo.EndCursor == "" {
+			return threads, nil
+		}
+		cur := rt.PageInfo.EndCursor
+		after = &cur
 	}
-	return threads, nil
 }
 
 // maxPriorBytes caps the earlier-review text given to an incremental

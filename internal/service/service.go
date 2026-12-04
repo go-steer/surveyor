@@ -53,6 +53,10 @@ type Server struct {
 	// Record, when set, keeps review, comment and thread activity for
 	// shadow-mode measurement.
 	Record func(ctx context.Context, a Activity) error
+	// Regate, when set, acts on review activity after it is recorded: in
+	// enforce mode, a thread resolved or unresolved re-evaluates the
+	// pull request's check.
+	Regate func(ctx context.Context, a Activity) error
 	// ReviewTimeout bounds one review, retries included. Default 45m: a
 	// large diff is reviewed in parts, several finders after another.
 	ReviewTimeout time.Duration
@@ -129,14 +133,21 @@ func (s *Server) webhook(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	} else if a != nil {
-		if s.Record != nil {
-			// Shutdown drains activity uploads (they are short) rather
-			// than cancelling them.
+		if s.Record != nil || s.Regate != nil {
+			// Shutdown drains activity uploads and re-evaluations (they
+			// are short) rather than cancelling them.
 			ok := s.start(func() {
 				ctx, cancel := context.WithTimeout(context.WithoutCancel(s.base), time.Minute)
 				defer cancel()
-				if err := s.Record(ctx, *a); err != nil {
-					s.Log.Error("recording activity failed", "event", a.Event, "repo", a.Repo, "pr", a.Number, "err", err)
+				if s.Record != nil {
+					if err := s.Record(ctx, *a); err != nil {
+						s.Log.Error("recording activity failed", "event", a.Event, "repo", a.Repo, "pr", a.Number, "err", err)
+					}
+				}
+				if s.Regate != nil {
+					if err := s.Regate(ctx, *a); err != nil {
+						s.Log.Error("re-evaluating the check failed", "event", a.Event, "repo", a.Repo, "pr", a.Number, "err", err)
+					}
 				}
 			})
 			if !ok {

@@ -1,5 +1,6 @@
 # surveyor serve on GKE Autopilot in go-steer-drydock (docs/surveyor-app.md).
-# Shadow mode: comment-only reviews and a neutral `surveyor` check.
+# Enforce mode: comment-only reviews; the `surveyor` check fails while a
+# blocking finding's thread is open (docs/surveyor-app.md, "Enforce mode").
 # Replace IMAGE and HOSTNAME before applying (deploy/README.md).
 apiVersion: v1
 kind: Namespace
@@ -57,6 +58,7 @@ spec:
             - {name: SURVEYOR_SETTLE, value: 4m}
             - {name: SURVEYOR_QUIET_AFTER, value: 30m}
             - {name: SURVEYOR_FINAL_MIN_LINES, value: "50"}
+            - {name: SURVEYOR_MODE, value: enforce}
             - {name: SURVEYOR_WORKERS, value: "2"}
             - {name: SURVEYOR_MODCACHE, value: /cache/gomod}
             # Empty reviews everyone; a comma-separated list limits reviews to those authors.

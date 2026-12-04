@@ -42,6 +42,9 @@ type Activity struct {
 	CommitID  string    `json:"commit_id,omitempty"`
 	Body      string    `json:"body,omitempty"` // truncated
 	At        time.Time `json:"at"`
+	// InstallationID is the App installation the event came through, for
+	// acting on it (enforce mode); not recorded.
+	InstallationID int64 `json:"-"`
 }
 
 const activityBodyMax = 4000
@@ -59,7 +62,10 @@ type activityPayload struct {
 	Repository struct {
 		FullName string `json:"full_name"`
 	} `json:"repository"`
-	Sender user `json:"sender"`
+	Sender       user `json:"sender"`
+	Installation struct {
+		ID int64 `json:"id"`
+	} `json:"installation"`
 	Review struct {
 		ID       int64  `json:"id"`
 		State    string `json:"state"`
@@ -98,7 +104,7 @@ func parseActivity(event string, body []byte, now time.Time) (*Activity, error) 
 		return nil, fmt.Errorf("%s payload: %w", event, err)
 	}
 	a := &Activity{Event: event, Action: p.Action, Repo: p.Repository.FullName, Number: p.PullRequest.Number,
-		Actor: p.Sender.Login, ActorType: p.Sender.Type, At: now.UTC()}
+		Actor: p.Sender.Login, ActorType: p.Sender.Type, At: now.UTC(), InstallationID: p.Installation.ID}
 	switch event {
 	case "pull_request_review":
 		a.ReviewID, a.State, a.CommitID, a.Body = p.Review.ID, p.Review.State, p.Review.CommitID, clip(p.Review.Body)

@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -145,14 +146,36 @@ func (rc *Reconciler) Pass(ctx context.Context) (int, error) {
 // reconcilePR queues a review for one pull request if it needs one, and
 // reports how many it queued (0 or 1).
 func (rc *Reconciler) reconcilePR(ctx context.Context, g *gh, inst int64, repo string, pr openPR) (int, error) {
-	runs, err := g.checkRuns(ctx, repo, pr.Head.SHA, rc.Reviewer.App.AppID)
+	runs, err := g.checkRuns(ctx, repo, pr.Head.SHA, rc.Reviewer.App.AppID, false)
 	if err != nil {
 		return 0, err
+	}
+	// In enforce mode, repair a thread-gated check whose re-evaluation
+	// was lost (a failed update after a thread was resolved), and decide
+	// what follows on the check as it now stands: a check just turned to
+	// failure doesn't lead to a final review. If the check's state is
+	// unknown, no final review starts this pass.
+	finalOK := true
+	if rc.Reviewer.enforcing() && len(runs) > 0 {
+		if l := latestRun(runs); l.Status == "completed" && strings.Contains(l.Output.Summary, gateMarker) {
+			now, err := rc.Reviewer.regate(ctx, rc.log(), g, repo, pr.Number, 0, false)
+			switch {
+			case err != nil:
+				rc.log().Warn("re-evaluating the check failed", "repo", repo, "pr", pr.Number, "err", err)
+				finalOK = false
+			case now != nil:
+				for i := range runs {
+					if runs[i].ID == now.ID {
+						runs[i] = *now
+					}
+				}
+			}
+		}
 	}
 	j := Job{InstallationID: inst, Repo: repo, Number: pr.Number, HeadSHA: pr.Head.SHA,
 		Author: pr.User.Login, UpdatedAt: pr.UpdatedAt}
 	why := rc.needsReview(runs)
-	if why == "" && rc.quietAfterIncremental(runs) && rc.claimFinal(repo, pr.Number, pr.Head.SHA) {
+	if why == "" && finalOK && rc.quietAfterIncremental(runs) && rc.claimFinal(repo, pr.Number, pr.Head.SHA) {
 		done, err := rc.hasFinal(ctx, g, repo, pr.Number, pr.Head.SHA)
 		if err != nil {
 			rc.releaseFinal(repo, pr.Number, pr.Head.SHA) // decide again next pass
@@ -218,11 +241,13 @@ type openPR struct {
 }
 
 type checkRun struct {
+	ID          int64     `json:"id"`
 	Status      string    `json:"status"`
 	Conclusion  string    `json:"conclusion"`
 	StartedAt   time.Time `json:"started_at"`
 	CompletedAt time.Time `json:"completed_at"`
 	Output      struct {
+		Title   string `json:"title"`
 		Summary string `json:"summary"`
 	} `json:"output"`
 }
@@ -253,7 +278,9 @@ func (rc *Reconciler) quietAfterIncremental(runs []checkRun) bool {
 	}
 	l := latestRun(runs)
 	kind, ok := parseMarker(l.Output.Summary)
-	return ok && kind == KindIncremental && l.Status == "completed" && l.Conclusion == "neutral" &&
+	// A passing check: neutral in shadow mode, success in enforce mode. A
+	// pull request held by blocking findings isn't ready for a final look.
+	return ok && kind == KindIncremental && l.Status == "completed" && (l.Conclusion == "neutral" || l.Conclusion == "success") &&
 		now().Sub(l.CompletedAt) >= quiet
 }
 
@@ -332,9 +359,13 @@ func (g *gh) openPRs(ctx context.Context, repo string) ([]openPR, error) {
 }
 
 // checkRuns lists the `surveyor` check runs on a commit made by the App
-// (appID): another App's check of the same name doesn't count.
-func (g *gh) checkRuns(ctx context.Context, repo, sha, appID string) ([]checkRun, error) {
+// (appID): another App's check of the same name doesn't count. GitHub
+// returns only the latest run unless all is set.
+func (g *gh) checkRuns(ctx context.Context, repo, sha, appID string, all bool) ([]checkRun, error) {
 	q := url.Values{"check_name": {CheckName}, "per_page": {"100"}}
+	if all {
+		q.Set("filter", "all")
+	}
 	if _, err := strconv.ParseInt(appID, 10, 64); err == nil {
 		q.Set("app_id", appID)
 	}
