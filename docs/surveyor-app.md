@@ -369,6 +369,24 @@ core-agent (from 2026-11-30), five rebases each forced a full deep review
 second final on #1655 after a small push and finals after incremental
 reviews of a few lines.
 
+## Large pull requests
+
+A diff over the 200 KB prompt cap used to leave the finders only the list
+of changed files: they read files one by one, ran out of model calls, and
+the review ended incomplete, failing the required check on every head.
+From 2026-11-29 to 2026-12-04 that was 34 of 103 reviews, all of them on
+core-agent's largest PRs (#1647 at about 430 KB, #1653 at 260 KB, #1654 at
+230 KB), at $17–25 each.
+
+Such a diff is now reviewed in parts: whole files in diff order (so a
+package's files and their tests stay together), each part up to 150 KB.
+Every finder pass of the lane runs once per part, with that part's diff
+in its prompt and the whole PR's file list as context, at most four
+finders at once. The findings are de-duplicated and verified together, as
+for one part. The check summary says how many parts ran. A single file's
+diff over the cap still leaves its finder only the file list, and the
+review is incomplete.
+
 ## Fault tolerance
 
 The `surveyor` check is required, so a lost review blocks a merge. The
@@ -379,7 +397,7 @@ service heals itself:
   head whose `surveyor` check is:
   - missing: a webhook was missed, for example during a deploy, and GitHub
     doesn't retry deliveries;
-  - stuck in progress for over 45 minutes;
+  - stuck in progress for over an hour (the time limit plus 15 minutes);
   - cancelled by a restart.
 
   It never interrupts a review that's already running. A failed check is
@@ -388,8 +406,10 @@ service heals itself:
   hiccup) is retried after 30 seconds and again after 2 minutes. The check
   stays in progress and says "Retrying", so a transient error never shows
   as a failed review.
-- **Time limit:** a review that runs past 30 minutes, retries included,
-  fails ("Review failed: re-run this check") instead of holding the check.
+- **Time limit:** a review that runs past `SURVEYOR_REVIEW_TIMEOUT`
+  (default 45 minutes, enough for a large PR reviewed in parts), retries
+  included, fails ("Review failed: re-run this check") instead of holding
+  the check.
 - **Shutdown:** on SIGTERM, running reviews end "Interrupted", and the
   reconciler picks them up after the restart.
 

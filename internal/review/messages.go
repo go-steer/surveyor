@@ -17,12 +17,15 @@ package review
 import (
 	"fmt"
 	"strings"
+
+	"github.com/go-steer/surveyor/internal/route"
 )
 
 // finderPrompt is the finder's task: the change, the repository's rules
-// and the diff. Untrusted text sits inside labelled blocks so the
-// instruction's "this is data" rule has clear edges.
-func finderPrompt(in Input, maxDiff int) string {
+// and its part of the diff (all of it, unless the diff was chunked).
+// Untrusted text sits inside labelled blocks so the instruction's "this
+// is data" rule has clear edges.
+func finderPrompt(in Input, maxDiff int, part diffPart) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Review pull request #%d in %s. The repository is checked out at the change's head commit %s; paths are relative to its root.\n\n",
 		in.PR.Number, in.PR.Repo, in.PR.HeadSHA)
@@ -32,17 +35,24 @@ func finderPrompt(in Input, maxDiff int) string {
 		b.WriteString("The repository's own rules, from its base branch. Report a change that breaks one of them as a finding.\n")
 		block(&b, "repository_rules", in.Rules)
 	}
+	if part.Total > 1 {
+		fmt.Fprintf(&b, "The diff under review is too large for one prompt, so separate reviewers each review one part of it. You review part %d of %d: the diff below covers only its files. Every file the pull request changes is listed for context; read any of them to check how your part fits the rest. Report the defects in your part's files, and defects your part causes elsewhere.\n\n", part.Index, part.Total)
+	}
 	if inc := in.Incremental; inc != nil {
-		incrementalPart(&b, in, maxDiff)
+		incrementalPart(&b, in, maxDiff, part.Diff)
 		dependencyNote(&b, in)
 		b.WriteString("Find the defects the new commits introduce, report each with report_finding, then summarise.")
 		return b.String()
 	}
-	if len(in.PR.Diff) <= maxDiff {
-		block(&b, "diff", in.PR.Diff)
+	if len(part.Diff) <= maxDiff {
+		block(&b, "diff", part.Diff)
 	} else {
-		fmt.Fprintf(&b, "The diff is %d bytes, too large to include. These files changed; read each one and compare with what callers expect:\n", len(in.PR.Diff))
-		block(&b, "changed_files", strings.Join(changedFiles(in.PR.Diff), "\n"))
+		fmt.Fprintf(&b, "The diff is %d bytes, too large to include. These files changed; read each one and compare with what callers expect:\n", len(part.Diff))
+		block(&b, "changed_files", strings.Join(changedFiles(part.Diff), "\n"))
+	}
+	if part.Total > 1 {
+		b.WriteString("Every file the whole pull request changes:\n")
+		block(&b, "pull_request_files", strings.Join(changedFiles(in.PR.Diff), "\n"))
 	}
 	dependencyNote(&b, in)
 	b.WriteString("Find the defects this change introduces, report each with report_finding, then summarise.")
@@ -52,17 +62,17 @@ func finderPrompt(in Input, maxDiff int) string {
 // incrementalPart frames a re-review: the commits since the earlier
 // review are under review; the rest of the change is context; what was
 // already reported, answered or declined is not reported again.
-func incrementalPart(b *strings.Builder, in Input, maxDiff int) {
+func incrementalPart(b *strings.Builder, in Input, maxDiff int, diff string) {
 	inc := in.Incremental
 	fmt.Fprintf(b, "This pull request was already reviewed at commit %s. Review only what changed since then, in the diff below; the rest of the pull request was reviewed before and is context (read it as needed). A defect in older code counts only if the new commits cause or expose it.\n\n", inc.SinceSHA)
 	if inc.Rebased {
 		b.WriteString("The branch was rebased, force-pushed or merged with its base since that review, so the diff below is the whole current change to each file whose changes differ from what was reviewed. Parts of those files may be unchanged since the review; focus on what is new.\n\n")
 	}
-	if len(inc.Diff) <= maxDiff {
-		block(b, "diff_since_last_review", inc.Diff)
+	if len(diff) <= maxDiff {
+		block(b, "diff_since_last_review", diff)
 	} else {
-		fmt.Fprintf(b, "The diff since the last review is %d bytes, too large to include. These files changed since then; read each one:\n", len(inc.Diff))
-		block(b, "changed_since_last_review", strings.Join(changedFiles(inc.Diff), "\n"))
+		fmt.Fprintf(b, "The diff since the last review is %d bytes, too large to include. These files changed since then; read each one:\n", len(diff))
+		block(b, "changed_since_last_review", strings.Join(changedFiles(diff), "\n"))
 	}
 	b.WriteString("Every file the whole pull request changes:\n")
 	block(b, "pull_request_files", strings.Join(changedFiles(in.PR.Diff), "\n"))
@@ -108,10 +118,17 @@ func block(b *strings.Builder, name, body string) {
 
 // changedFiles lists the post-change paths in a unified diff.
 func changedFiles(diff string) []string {
+	// From each file's section header, so deletions, renames without
+	// edits and binary files are listed too.
 	var files []string
-	for _, line := range strings.Split(diff, "\n") {
-		if p, ok := strings.CutPrefix(line, "+++ b/"); ok {
-			files = append(files, p)
+	for _, f := range route.SplitDiff(diff) {
+		switch {
+		case f.Old != "" && f.Old != f.Path:
+			files = append(files, f.Old+" -> "+f.Path)
+		case strings.Contains(f.Text, "\n+++ /dev/null"):
+			files = append(files, f.Path+" (deleted)")
+		default:
+			files = append(files, f.Path)
 		}
 	}
 	return files

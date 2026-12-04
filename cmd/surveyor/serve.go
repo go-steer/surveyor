@@ -53,6 +53,7 @@ func serve(ctx context.Context, args []string, stderr io.Writer) int {
 	verifyModel := fs.String("verify-model", envOr("SURVEYOR_VERIFY_MODEL", "claude-sonnet-5-5"), "verifier model, all lanes")
 	authors := fs.String("authors", os.Getenv("SURVEYOR_AUTHORS"), "comma-separated logins to review (empty: everyone)")
 	workers := fs.Int("workers", envInt("SURVEYOR_WORKERS", 2), "reviews at once")
+	reviewTimeout := fs.Duration("review-timeout", envDuration("SURVEYOR_REVIEW_TIMEOUT", 45*time.Minute), "time limit for one review, retries included")
 	appSlug := fs.String("app-slug", envOr("SURVEYOR_APP_SLUG", "go-steer-surveyor"), "the App's login without [bot], to find its earlier reviews for incremental re-reviews (empty: review every head in full)")
 	settle := fs.Duration("settle", envDuration("SURVEYOR_SETTLE", 4*time.Minute), "how long a push's review waits for further pushes")
 	finalMin := fs.Int("final-min-lines", envInt("SURVEYOR_FINAL_MIN_LINES", service.DefaultFinalMinLines), "lines (outside docs, tests and generated files) that must change after a whole-change review before a quiet pull request gets a final review (0 or less: always)")
@@ -112,7 +113,7 @@ func serve(ctx context.Context, args []string, stderr io.Writer) int {
 		rv.FinalMinLines = -1 // always; 0 would mean the default
 	}
 	srv := &service.Server{WebhookSecret: []byte(strings.TrimSpace(string(hook))), Run: rv.Run, Record: rv.Store.PutActivity,
-		Workers: *workers, Settle: *settle, Log: log}
+		Workers: *workers, Settle: *settle, ReviewTimeout: *reviewTimeout, Log: log}
 	hs := &http.Server{Addr: *addr, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout: time.Minute, WriteTimeout: time.Minute, IdleTimeout: 2 * time.Minute,
 		BaseContext: func(net.Listener) context.Context { return ctx }}

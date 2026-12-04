@@ -151,7 +151,7 @@ func checkSummary(res *review.Result, m reviewMeta) checkOutput {
 	}
 	s := fmt.Sprintf("%d blocking, %d pre-existing, %d nits; %d refuted by verification.%s\n\n%sCost $%.2f, %s.",
 		len(res.Blocking()), len(res.PreExisting()), len(res.Nits()), len(res.Refuted),
-		coverageNote(res.Coverage), laneNote(m.Lane, ". "), res.Usage.CostUSD, res.Duration.Round(1e9))
+		coverageNote(res.Coverage)+partsNote(res.Coverage), laneNote(m.Lane, ". "), res.Usage.CostUSD, res.Duration.Round(1e9))
 	if k := kindNote(m); k != "" {
 		s = k + "\n\n" + s
 	}
@@ -171,6 +171,14 @@ func noChangeSummary(m reviewMeta) checkOutput {
 	}
 	return checkOutput{Title: "Shadow: no change since the last review",
 		Summary: why + " Nothing new to review; re-run this check for a fresh full review.\n" + marker(KindIncremental, m.Head)}
+}
+
+// partsNote says a diff too large for one prompt was reviewed in parts.
+func partsNote(c review.Coverage) string {
+	if c.Chunks == 0 {
+		return ""
+	}
+	return fmt.Sprintf(" The diff was reviewed in %d parts.", c.Chunks)
 }
 
 // laneNote names the review lane and why it was picked, followed by sep;
