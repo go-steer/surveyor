@@ -61,12 +61,24 @@ type Reviewer struct {
 	// review before a quiet pull request gets a final review: 0 means
 	// DefaultFinalMinLines, negative always.
 	FinalMinLines int
+	// Mode is ModeShadow (the default) or ModeEnforce: whether the check
+	// gates on open blocking findings.
+	Mode string
+	// PriorWait bounds how long an unchanged head waits for an earlier
+	// review of its change to finish; 0 means 3 minutes.
+	PriorWait time.Duration
+	// UpdateDelays are the waits before each attempt of a check update
+	// nothing repairs later; nil means 0, 2s and 10s.
+	UpdateDelays []time.Duration
 	// GitHubAPI overrides https://api.github.com (tests).
 	GitHubAPI string
 	Log       *slog.Logger
 
 	mu     sync.Mutex
 	tokens map[int64]ghapp.Token
+	// regateMu serializes check re-evaluations, so two threads resolved
+	// at once can't land their updates out of order.
+	regateMu sync.Mutex
 }
 
 // token returns an installation token valid for at least ten minutes.
@@ -131,7 +143,7 @@ func (r *Reviewer) Run(ctx context.Context, j Job) (err error) {
 			return err
 		}
 	}
-	rec := Record{Repo: j.Repo, Number: j.Number, HeadSHA: j.HeadSHA, Author: j.Author, Mode: "shadow"}
+	rec := Record{Repo: j.Repo, Number: j.Number, HeadSHA: j.HeadSHA, Author: j.Author, Mode: r.mode()}
 	defer func() {
 		// The job's context may be cancelled (a newer head); the final
 		// updates still need to land.
@@ -200,6 +212,13 @@ func (r *Reviewer) Run(ctx context.Context, j Job) (err error) {
 		if checkID == 0 {
 			return nil
 		}
+		if r.enforcing() {
+			conclusion, out, err := r.noChangeCheck(ctx, g, j, checkID, m)
+			if err != nil {
+				return err
+			}
+			return g.finishCheck(ctx, j.Repo, checkID, conclusion, out)
+		}
 		return g.finishCheck(ctx, j.Repo, checkID, "neutral", noChangeSummary(m))
 	}
 	rec.Result, rec.Outcome = res, res.Outcome()
@@ -236,6 +255,8 @@ type reviewMeta struct {
 	// NoChange marks an incremental review with nothing to review: the
 	// change's own patches are as they were at Since.
 	NoChange bool
+	// Enforce is set for publishing in enforce mode.
+	Enforce bool
 }
 
 // attempt fetches, plans (full or incremental), routes, checks out and
@@ -570,10 +591,24 @@ func (r *Reviewer) publish(ctx context.Context, log *slog.Logger, j Job, checkID
 	if err != nil {
 		return err
 	}
+	// From here on the job's cancellation (a newer head) is ignored: the
+	// finished review is posted and its check completed, so a cancelled
+	// check always means no review was posted. (A head with the same
+	// change carries the posted verdict over, which a cancelled check
+	// would lose.)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+	defer cancel()
 	// Always post, even with no findings: in shadow mode the review is how
 	// people see that surveyor looked, and it puts surveyor in the PR's
 	// Reviewers list the way any submitted review does.
+	m.Enforce = r.enforcing()
 	body, comments := buildReview(res, diff, m)
+	threaded := 0 // blocking findings posted as threads
+	for _, c := range comments {
+		if strings.Contains(c.Body, blockingMarker) {
+			threaded++
+		}
+	}
 	if err := g.commentReview(ctx, j.Repo, j.Number, j.HeadSHA, body, comments); err != nil && len(comments) > 0 {
 		// An inline comment GitHub won't place rejects the whole review;
 		// post everything in the body instead.
@@ -581,20 +616,78 @@ func (r *Reviewer) publish(ctx context.Context, log *slog.Logger, j Job, checkID
 		if err := g.commentReview(ctx, j.Repo, j.Number, j.HeadSHA, bodyWithInline(body, comments), nil); err != nil {
 			return fmt.Errorf("posting the review: %w", err)
 		}
+		threaded = 0
 	} else if err != nil {
 		return fmt.Errorf("posting the review: %w", err)
 	}
-	if checkID == 0 {
-		return nil
+	if err := r.finishPublished(ctx, log, g, j, checkID, res, m, threaded); err != nil {
+		return postedError{err}
 	}
-	return g.finishCheck(ctx, j.Repo, checkID, checkConclusion(res), checkSummary(res, m))
+	return nil
+}
+
+// postedError is a failure after the review was posted: the check fails
+// ("Review failed") rather than ending as cancelled, even if the job was
+// cancelled meanwhile.
+type postedError struct{ err error }
+
+func (e postedError) Error() string { return e.err.Error() }
+func (e postedError) Unwrap() error { return e.err }
+
+// finishPublished completes the check of a posted review; for a final
+// review, which has no check of its own, it updates the head's check.
+func (r *Reviewer) finishPublished(ctx context.Context, log *slog.Logger, g *gh, j Job, checkID int64, res *review.Result, m reviewMeta, threaded int) error {
+	if !m.Enforce {
+		if checkID == 0 {
+			return nil
+		}
+		return g.finishCheck(ctx, j.Repo, checkID, checkConclusion(res), checkSummary(res, m))
+	}
+	if checkID == 0 {
+		// A final review's new threads hold the head's check too, and
+		// so do blocking findings it couldn't post as threads. That
+		// holds for an incomplete final review as well; its
+		// incompleteness alone doesn't fail a check a whole review
+		// already passed. It may gate a passing shadow-mode check.
+		if n := len(res.Blocking()) - threaded; n > 0 {
+			return r.failHeadCheck(ctx, log, g, j.Repo, j.Number, n)
+		}
+		_, err := r.regate(ctx, log, g, j.Repo, j.Number, threaded, true)
+		return err
+	}
+	conclusion, out := checkConclusion(res), checkSummary(res, m)
+	switch {
+	case !res.Coverage.Complete():
+	case len(res.Blocking()) > threaded:
+		conclusion, out = enforcedUnthreaded(len(res.Blocking())-threaded, out)
+	default:
+		open, err := r.openBlocking(ctx, g, j.Repo, j.Number)
+		if err != nil {
+			return fmt.Errorf("counting open blocking threads: %w", err)
+		}
+		// The threads just posted are open, even if the thread list
+		// doesn't show them yet.
+		conclusion, out = gate(max(open, threaded), out)
+	}
+	if err := g.finishCheck(ctx, j.Repo, checkID, conclusion, out); err != nil {
+		return err
+	}
+	// A thread resolved or unresolved while the review ran found the
+	// check in progress and was skipped: count again now it's complete.
+	if strings.Contains(out.Summary, gateMarker) {
+		if _, err := r.regate(ctx, log, g, j.Repo, j.Number, threaded, false); err != nil {
+			log.Warn("re-evaluating the check failed", "repo", j.Repo, "pr", j.Number, "err", err)
+		}
+	}
+	return nil
 }
 
 // superseded reports whether a job ended because a newer head cancelled
 // it. The job's context decides, not the error: cancelling interrupts
 // subprocesses and requests, whose errors don't wrap context.Canceled.
 func superseded(ctx context.Context, err error) bool {
-	if err == nil || errors.Is(context.Cause(ctx), errTimedOut) {
+	var posted postedError
+	if err == nil || errors.Is(context.Cause(ctx), errTimedOut) || errors.As(err, &posted) {
 		return false
 	}
 	return errors.Is(err, context.Canceled) || ctx.Err() != nil

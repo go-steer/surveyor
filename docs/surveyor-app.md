@@ -193,6 +193,51 @@ On the App's settings page:
 4. Save. GitHub sends a ping; the App's "Advanced" tab shows whether the
    service answered it.
 
+## Enforce mode
+
+`SURVEYOR_MODE=enforce` (set in `deploy/surveyor.yaml`) makes the
+`surveyor` check gate on surveyor's blocking findings. Everything below
+under "Shadow-mode behaviour" still applies, except for the check's
+conclusion and the review's opening note. Results are recorded as in
+shadow mode, with `"mode": "enforce"`.
+
+- **The check fails while any blocking thread is open.** Each blocking
+  finding is an inline thread, tagged with a hidden marker. A complete
+  review ends **success** when none of surveyor's tagged threads on the
+  pull request is unresolved (outdated ones from earlier heads count too),
+  and **failure** ("N blocking findings open") otherwise.
+- **Resolving the thread is the override.** Fix the finding, or reply with
+  why it doesn't apply, then resolve the thread. surveyor re-evaluates the
+  head's check on every thread resolved or unresolved, so the check turns
+  green when the last blocking thread is resolved, with no new review. A
+  failed update is retried, and the reconciler's next pass (every 5
+  minutes) repairs one that is still wrong.
+  Whether the author fixed or answered a finding is recorded, as before.
+- **Should-fix findings, nits and pre-existing findings never fail the
+  check.** Should-fix threads still hold the merge where conversation
+  resolution is required, like any thread.
+- **Some failures only a re-run clears:** an incomplete or failed review
+  (as in shadow mode), and blocking findings GitHub refused to place
+  inline, which are listed in the review body and can't be resolved.
+- **A head whose change is unchanged** (a rebase, or a merge from the base
+  branch) keeps the earlier verdict: it fails if the review it carries
+  over failed or was incomplete, and otherwise follows the open threads.
+  If that earlier review is still finishing (a newer push superseded it
+  as it posted), the check waits up to 3 minutes for its verdict, then
+  fails closed.
+- **A final review** posts no check of its own; its new blocking threads
+  turn the head's check to failure, even when the final review itself
+  was incomplete. Blocking findings it couldn't post as threads fail the
+  head through a new `surveyor` check run, which a running review can't
+  overwrite and resolving threads doesn't clear. Right after the switch, it also gates a passing
+  shadow-mode check on its threads; failed and incomplete checks are
+  never cleared this way.
+- **A review that has started posting finishes,** even if a newer push
+  cancels the job: a cancelled check always means no review was posted.
+- **No approvals yet.** Reviews stay `COMMENT`. surveyor approving, and
+  the ruleset counting it, is the later step in `docs/DESIGN.md` §9.
+- Threads posted in shadow mode carry no marker and don't fail the check.
+
 ## Shadow-mode behaviour
 
 - **Inline comments are review threads.** core-agent and surveyor require

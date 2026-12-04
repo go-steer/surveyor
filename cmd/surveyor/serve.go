@@ -58,6 +58,7 @@ func serve(ctx context.Context, args []string, stderr io.Writer) int {
 	settle := fs.Duration("settle", envDuration("SURVEYOR_SETTLE", 4*time.Minute), "how long a push's review waits for further pushes")
 	finalMin := fs.Int("final-min-lines", envInt("SURVEYOR_FINAL_MIN_LINES", service.DefaultFinalMinLines), "lines (outside docs, tests and generated files) that must change after a whole-change review before a quiet pull request gets a final review (0 or less: always)")
 	quiet := fs.Duration("quiet-after", envDuration("SURVEYOR_QUIET_AFTER", 30*time.Minute), "how long a pull request stays unchanged after an incremental review before its final review (negative: none)")
+	mode := fs.String("mode", envOr("SURVEYOR_MODE", service.ModeShadow), "shadow (the check reports, never blocks) or enforce (the check fails while a blocking finding's thread is open)")
 	modCache := fs.String("modcache", envOr("SURVEYOR_MODCACHE", ""), "writable Go module cache for dependency source (empty: none)")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -98,6 +99,12 @@ func serve(ctx context.Context, args []string, stderr io.Writer) int {
 			allowed[a] = true
 		}
 	}
+	if *mode != service.ModeShadow && *mode != service.ModeEnforce {
+		return fail(stderr, fmt.Errorf("--mode %q: want %s or %s", *mode, service.ModeShadow, service.ModeEnforce))
+	}
+	if *mode == service.ModeEnforce && *appSlug == "" {
+		return fail(stderr, fmt.Errorf("--mode enforce needs --app-slug to find surveyor's threads"))
+	}
 	rv := &service.Reviewer{
 		App:   &ghapp.Client{AppID: *appID, Key: key},
 		Lanes: lanes, Verifier: verifier,
@@ -107,17 +114,18 @@ func serve(ctx context.Context, args []string, stderr io.Writer) int {
 		Store:    service.NewStore(*bucket),
 		Authors:  allowed,
 		AppSlug:  *appSlug,
+		Mode:     *mode,
 		Log:      log,
 	}
 	if rv.FinalMinLines = *finalMin; *finalMin <= 0 {
 		rv.FinalMinLines = -1 // always; 0 would mean the default
 	}
 	srv := &service.Server{WebhookSecret: []byte(strings.TrimSpace(string(hook))), Run: rv.Run, Record: rv.Store.PutActivity,
-		Workers: *workers, Settle: *settle, ReviewTimeout: *reviewTimeout, Log: log}
+		Regate: rv.Regate, Workers: *workers, Settle: *settle, ReviewTimeout: *reviewTimeout, Log: log}
 	hs := &http.Server{Addr: *addr, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout: time.Minute, WriteTimeout: time.Minute, IdleTimeout: 2 * time.Minute,
 		BaseContext: func(net.Listener) context.Context { return ctx }}
-	log.Info("surveyor serve listening", "addr", *addr, "app_id", *appID, "mode", "shadow", "lanes", *lanesSpec, "verify_model", *verifyModel, "authors", *authors,
+	log.Info("surveyor serve listening", "addr", *addr, "app_id", *appID, "mode", *mode, "lanes", *lanesSpec, "verify_model", *verifyModel, "authors", *authors,
 		"app_slug", *appSlug, "settle", settle.String(), "quiet_after", quiet.String())
 	served := make(chan error, 1)
 	go func() { served <- hs.ListenAndServe() }()
