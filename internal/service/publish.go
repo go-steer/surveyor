@@ -64,16 +64,25 @@ func diffLines(diff string) map[string]map[int]bool {
 // shadowNote opens every shadow-mode review so readers know it is advisory.
 const shadowNote = "**surveyor (shadow mode).** Its verdict is advisory and never blocks a merge. Inline comments are review threads like any other: fix the finding or answer it, then resolve the thread (repositories that require conversation resolution block the merge until every thread is resolved). Findings were checked by a second pass before posting."
 
-// buildReview renders a result as one COMMENT review: blocking findings
-// inline where the diff shows their line, everything else in the body.
+// buildReview renders a result as one COMMENT review: each blocking
+// finding as an inline thread, everything else in the body. A finding on
+// a line the diff doesn't show sits on the nearest line it does show in
+// the same file, saying which line it means: threads get answered and
+// resolved, body lists mostly don't (91% against 41% of blocking findings
+// fixed in shadow mode). Only a finding in a file the change doesn't
+// touch, where GitHub takes no comment, goes in the body.
 func buildReview(res *review.Result, diff string, m reviewMeta) (body string, comments []reviewComment) {
 	lines := diffLines(diff)
 	var inBody []review.Finding
 	for _, f := range res.Blocking() {
-		if lines[f.File][f.Line] {
-			comments = append(comments, reviewComment{Path: f.File, Line: f.Line, Side: "RIGHT", Body: findingText(f)})
-		} else {
+		switch at, ok := nearestLine(lines[f.File], f.Line); {
+		case !ok:
 			inBody = append(inBody, f)
+		case at == f.Line:
+			comments = append(comments, reviewComment{Path: f.File, Line: f.Line, Side: "RIGHT", Body: findingText(f)})
+		default:
+			comments = append(comments, reviewComment{Path: f.File, Line: at, Side: "RIGHT",
+				Body: fmt.Sprintf("%s\n\n_About line %d, which this change doesn't show: the comment sits on the nearest line it does._", findingText(f), f.Line)})
 		}
 	}
 	var b strings.Builder
@@ -87,7 +96,7 @@ func buildReview(res *review.Result, diff string, m reviewMeta) (body string, co
 	fmt.Fprintf(&b, "Outcome if enforced: **%s**.%s\n\n", outcomeWords(res.Outcome()), coverageNote(res.Coverage))
 
 	if len(inBody) > 0 {
-		b.WriteString("### Blocking, outside the diff\n\n")
+		b.WriteString("### Blocking, in files this change doesn't touch\n\n")
 		for _, f := range inBody {
 			fmt.Fprintf(&b, "- `%s:%d` %s\n", f.File, f.Line, findingText(f))
 		}
@@ -113,6 +122,26 @@ func buildReview(res *review.Result, diff string, m reviewMeta) (body string, co
 		b.WriteString(marker(m.Kind, m.Head) + "\n")
 	}
 	return b.String(), comments
+}
+
+// nearestLine is the line in lines (a file's commentable lines) closest to
+// want, the earlier one on a tie; false when the file has none.
+func nearestLine(lines map[int]bool, want int) (int, bool) {
+	best, ok := 0, false
+	for l := range lines {
+		d, bd := abs(l-want), abs(best-want)
+		if !ok || d < bd || (d == bd && l < best) {
+			best, ok = l, true
+		}
+	}
+	return best, ok
+}
+
+func abs(n int) int {
+	if n < 0 {
+		return -n
+	}
+	return n
 }
 
 // kindNote says what an incremental or final review covered; empty for a
