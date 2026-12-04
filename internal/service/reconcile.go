@@ -46,7 +46,8 @@ type Reconciler struct {
 	// Interval between passes. Default 5 minutes.
 	Interval time.Duration
 	// StaleAfter is how long a check may stay in progress before it is
-	// taken to be lost. It must exceed Server.ReviewTimeout. Default 45m.
+	// taken to be lost. It must exceed Server.ReviewTimeout. Default
+	// ReviewTimeout plus 15m.
 	StaleAfter time.Duration
 	// QuietAfter is how long the head of a pull request whose latest
 	// review was incremental must stay unchanged before its final review.
@@ -191,7 +192,7 @@ func (rc *Reconciler) needsReview(runs []checkRun) string {
 	}
 	stale := rc.StaleAfter
 	if stale <= 0 {
-		stale = 45 * time.Minute
+		stale = rc.Server.reviewTimeout() + 15*time.Minute
 	}
 	switch {
 	case latest.Status != "completed" && now().Sub(latest.StartedAt) > stale:

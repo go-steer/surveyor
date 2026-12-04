@@ -25,7 +25,7 @@ func TestFinderPromptIncremental(t *testing.T) {
 	since := "diff --git a/b.go b/b.go\n--- a/b.go\n+++ b/b.go\n@@ -1 +1,2 @@\n x\n+NEWCHANGE\n"
 	in := Input{PR: PullRequest{Repo: "o/r", Number: 1, HeadSHA: "h2", Diff: whole},
 		Incremental: &Incremental{SinceSHA: "h1", Diff: since, Prior: "- a.go:2 (resolved) old finding\n  reply from dev: declined"}}
-	p := finderPrompt(in, 1<<20)
+	p := finderPrompt(in, 1<<20, diffPart{Index: 1, Total: 1, Diff: in.reviewedDiff()})
 	for _, want := range []string{"already reviewed at commit h1", "<diff_since_last_review>", "NEWCHANGE", "<pull_request_files>\na.go\nb.go", "<earlier_reviews>", "reply from dev: declined", "Do not report a finding again"} {
 		if !strings.Contains(p, want) {
 			t.Errorf("incremental prompt lacks %q:\n%s", want, p)

@@ -53,7 +53,8 @@ type Server struct {
 	// Record, when set, keeps review, comment and thread activity for
 	// shadow-mode measurement.
 	Record func(ctx context.Context, a Activity) error
-	// ReviewTimeout bounds one review, retries included. Default 30m.
+	// ReviewTimeout bounds one review, retries included. Default 45m: a
+	// large diff is reviewed in parts, several finders after another.
 	ReviewTimeout time.Duration
 	// Workers bounds reviews running at once. Default 2.
 	Workers int
@@ -271,10 +272,7 @@ func (s *Server) submit(j Job, ifIdle bool) error {
 		}
 		log := s.Log.With("repo", j.Repo, "pr", j.Number, "head", short(j.HeadSHA))
 		log.Info("review started")
-		timeout := s.ReviewTimeout
-		if timeout <= 0 {
-			timeout = 30 * time.Minute
-		}
+		timeout := s.reviewTimeout()
 		ctx, stop := context.WithTimeoutCause(ctx, timeout, errTimedOut)
 		defer stop()
 		if err := s.Run(ctx, j); err != nil {
@@ -327,4 +325,12 @@ func short(sha string) string {
 		return sha[:8]
 	}
 	return sha
+}
+
+// reviewTimeout is ReviewTimeout or its default.
+func (s *Server) reviewTimeout() time.Duration {
+	if s == nil || s.ReviewTimeout <= 0 {
+		return 45 * time.Minute
+	}
+	return s.ReviewTimeout
 }

@@ -115,10 +115,15 @@ type Options struct {
 	FinderMaxSteps, VerifierMaxSteps int
 	// VerifyConcurrency bounds verifiers running at once. Default 4.
 	VerifyConcurrency int
-	// MaxDiffBytes caps the diff placed in the finder's prompt; beyond
-	// it the finder gets the file list and reads the files. Default
-	// 200,000.
-	MaxDiffBytes int
+	// MaxDiffBytes caps the diff placed in a finder's prompt. A larger
+	// diff is reviewed in chunks of whole files, each up to ChunkBytes,
+	// every finder pass running once per chunk; a single file's diff
+	// still over MaxDiffBytes leaves its finder only the file list.
+	// Defaults 200,000 and 150,000.
+	MaxDiffBytes, ChunkBytes int
+	// FinderConcurrency bounds finder agents running at once (passes
+	// times chunks). Default 4.
+	FinderConcurrency int
 	// Pricing and Backend price the usage; both optional. Backends
 	// overrides Backend per model name, for reviews whose finder and
 	// verifier run on different providers.
@@ -181,9 +186,12 @@ type Result struct {
 // review that hit a cap may have missed defects, so "no findings" from it
 // is not evidence the change is clean.
 type Coverage struct {
-	// DiffBytes is the size of the diff; DiffTruncated is set when it was
-	// over MaxDiffBytes, so the finder got only the file list.
+	// DiffBytes is the size of the reviewed diff. Chunks is how many
+	// parts a diff over MaxDiffBytes was reviewed in (0: it fit in one
+	// prompt). DiffTruncated is set when a part was still over
+	// MaxDiffBytes (one huge file), so its finder got only the file list.
 	DiffBytes     int  `json:"diff_bytes"`
+	Chunks        int  `json:"chunks,omitempty"`
 	DiffTruncated bool `json:"diff_truncated"`
 	// FinderCalls is the finders' model calls, summed over passes;
 	// FinderHitCap is set when any pass reached FinderMaxSteps.
@@ -222,36 +230,53 @@ func Review(ctx context.Context, in Input, opt Options) (*Result, error) {
 	tracker := usage.NewTracker()
 
 	sink := &findingSink{}
-	// One agent per finder model and instruction (a style can have several).
+	// One agent per finder model and instruction (a style can have
+	// several), per chunk of a diff too large for one prompt.
 	passes, err := finderPasses(opt)
 	if err != nil {
 		return nil, err
 	}
-	runs := make([]AgentRun, len(passes))
-	errs := make([]error, len(passes))
+	parts := chunk(in.reviewedDiff(), opt.MaxDiffBytes, opt.ChunkBytes)
+	runs := make([]AgentRun, len(passes)*len(parts))
+	errs := make([]error, len(runs))
+	sem := make(chan struct{}, opt.FinderConcurrency)
 	var wg sync.WaitGroup
-	for i, p := range passes {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			runs[i], errs[i] = runFinder(ctx, in, opt, tracker, sink, p.model, p.instruction)
-		}()
+	for c, part := range parts {
+		prompt := finderPrompt(in, opt.MaxDiffBytes, part)
+		for i, p := range passes {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				runs[c*len(passes)+i], errs[c*len(passes)+i] = runFinder(ctx, in, opt, tracker, sink, p.model, p.instruction, prompt)
+			}()
+		}
 	}
 	wg.Wait()
 	if err := errors.Join(errs...); err != nil {
 		return nil, err
 	}
-	// The first finder's summary describes the change; coverage counts
-	// every pass, and any pass at its cap makes the review incomplete.
-	finder := runs[0]
-	for _, r := range runs[1:] {
+	// Each chunk's first finder summarises its part; coverage counts
+	// every agent, and any agent at its cap makes the review incomplete.
+	var finder AgentRun
+	var summaries []string
+	for k, r := range runs {
 		finder.ModelCalls += r.ModelCalls
 		finder.HitStepCap = finder.HitStepCap || r.HitStepCap
 		finder.Salvaged += r.Salvaged
 		finder.Cut = finder.Cut || r.Cut
+		if k%len(passes) == 0 && strings.TrimSpace(r.Text) != "" {
+			summaries = append(summaries, r.Text)
+		}
+	}
+	finder.Text = strings.Join(summaries, "\n\n")
+	truncated := false
+	for _, part := range parts {
+		truncated = truncated || len(part.Diff) > opt.MaxDiffBytes
 	}
 	found := sink.all()
-	if len(passes) > 1 {
+	if len(runs) > 1 {
 		found = dedupe(ctx, in, opt, tracker, found)
 	}
 	verified, refuted, capped, cut, err := verifyAll(ctx, in, opt, tracker, found)
@@ -264,7 +289,8 @@ func Review(ctx context.Context, in Input, opt Options) (*Result, error) {
 		Summary:  finder.Text,
 		Coverage: Coverage{
 			DiffBytes:       len(in.reviewedDiff()),
-			DiffTruncated:   len(in.reviewedDiff()) > opt.MaxDiffBytes,
+			DiffTruncated:   truncated,
+			Chunks:          chunksCount(parts),
 			FinderCalls:     finder.ModelCalls,
 			FinderMaxSteps:  opt.FinderMaxSteps,
 			FinderHitCap:    finder.HitStepCap,
@@ -298,6 +324,12 @@ func withDefaults(opt Options) Options {
 	}
 	if opt.MaxDiffBytes <= 0 {
 		opt.MaxDiffBytes = 200_000
+	}
+	if opt.ChunkBytes <= 0 || opt.ChunkBytes > opt.MaxDiffBytes {
+		opt.ChunkBytes = min(150_000, opt.MaxDiffBytes)
+	}
+	if opt.FinderConcurrency <= 0 {
+		opt.FinderConcurrency = 4
 	}
 	return opt
 }
@@ -426,13 +458,13 @@ func run(ctx context.Context, a *agent.Agent, prompt string, tracker *usage.Trac
 	return r, nil
 }
 
-func runFinder(ctx context.Context, in Input, opt Options, tracker *usage.Tracker, sink *findingSink, model adkmodel.LLM, instruction string) (AgentRun, error) {
+func runFinder(ctx context.Context, in Input, opt Options, tracker *usage.Tracker, sink *findingSink, model adkmodel.LLM, instruction, prompt string) (AgentRun, error) {
 	report, err := newReportTool(sink)
 	if err != nil {
 		return AgentRun{}, err
 	}
 	spec := AgentSpec{Model: model, Instruction: instruction, Level: opt.FinderLevel, MaxSteps: opt.FinderMaxSteps, Tools: []tool.Tool{report}}
-	r, err := RunAgent(ctx, in, opt, tracker, spec, finderPrompt(in, opt.MaxDiffBytes))
+	r, err := RunAgent(ctx, in, opt, tracker, spec, prompt)
 	if err != nil {
 		return r, fmt.Errorf("review: finder: %w", err)
 	}
