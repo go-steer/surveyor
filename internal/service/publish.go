@@ -85,6 +85,16 @@ func buildReview(res *review.Result, diff string, m reviewMeta) (body string, co
 				Body: fmt.Sprintf("%s\n\n_About line %d, which this change doesn't show: the comment sits on the nearest line it does._", findingText(f), f.Line)})
 		}
 	}
+	// Should-fix findings are threads too, marked as not blocking: real
+	// defects get answered where they are, but don't hold the outcome.
+	var shouldFixBody []review.Finding
+	for _, f := range res.ShouldFix() {
+		if lines[f.File][f.Line] {
+			comments = append(comments, reviewComment{Path: f.File, Line: f.Line, Side: "RIGHT", Body: shouldFixText(f)})
+		} else {
+			shouldFixBody = append(shouldFixBody, f)
+		}
+	}
 	var b strings.Builder
 	b.WriteString(shadowNote + "\n\n")
 	if k := kindNote(m); k != "" {
@@ -99,6 +109,13 @@ func buildReview(res *review.Result, diff string, m reviewMeta) (body string, co
 		b.WriteString("### Blocking, in files this change doesn't touch\n\n")
 		for _, f := range inBody {
 			fmt.Fprintf(&b, "- `%s:%d` %s\n", f.File, f.Line, findingText(f))
+		}
+		b.WriteString("\n")
+	}
+	if len(shouldFixBody) > 0 {
+		b.WriteString("### Should fix (not blocking), outside the diff\n\n")
+		for _, f := range shouldFixBody {
+			fmt.Fprintf(&b, "- `%s:%d` %s\n", f.File, f.Line, oneLine(f.Summary))
 		}
 		b.WriteString("\n")
 	}
@@ -156,6 +173,12 @@ func kindNote(m reviewMeta) string {
 	return ""
 }
 
+// shouldFixText is a should-fix finding's thread: the finding, marked as
+// not blocking.
+func shouldFixText(f review.Finding) string {
+	return fmt.Sprintf("**%s** (%s; should fix, not blocking)\n\n%s", oneLine(f.Summary), f.Verdict, strings.TrimSpace(f.FailureScenario))
+}
+
 func findingText(f review.Finding) string {
 	return fmt.Sprintf("**%s** (%s)\n\n%s", oneLine(f.Summary), f.Verdict, strings.TrimSpace(f.FailureScenario))
 }
@@ -178,8 +201,8 @@ func checkSummary(res *review.Result, m reviewMeta) checkOutput {
 	if !res.Coverage.Complete() {
 		title = "Review incomplete: needs a human review"
 	}
-	s := fmt.Sprintf("%d blocking, %d pre-existing, %d nits; %d refuted by verification.%s\n\n%sCost $%.2f, %s.",
-		len(res.Blocking()), len(res.PreExisting()), len(res.Nits()), len(res.Refuted),
+	s := fmt.Sprintf("%d blocking, %d should fix, %d pre-existing, %d nits; %d refuted by verification.%s\n\n%sCost $%.2f, %s.",
+		len(res.Blocking()), len(res.ShouldFix()), len(res.PreExisting()), len(res.Nits()), len(res.Refuted),
 		coverageNote(res.Coverage)+partsNote(res.Coverage), laneNote(m.Lane, ". "), res.Usage.CostUSD, res.Duration.Round(1e9))
 	if k := kindNote(m); k != "" {
 		s = k + "\n\n" + s

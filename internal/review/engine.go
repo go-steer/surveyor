@@ -531,9 +531,46 @@ func Verify(ctx context.Context, in Input, opt Options, tracker *usage.Tracker, 
 	return f, err
 }
 
-// verifyOne returns the finding with its verdict, and whether the
-// verifier hit its step cap or was cut short before deciding.
+// verifyOne returns the finding with its verdict, and whether a verifier
+// hit its step cap or was cut short before deciding. A finding still
+// important after verification gets a second, independent verifier, and
+// stays important only if that one agrees: one run's severity call varies
+// from run to run (replaying 147 judged findings, only 2 of 19 called
+// important in either of two runs were important in both), and an
+// important finding is the one that holds a merge.
 func verifyOne(ctx context.Context, in Input, opt Options, tracker *usage.Tracker, f Finding) (_ Finding, capped, cut bool, _ error) {
+	claimed := f.Severity
+	first, capped, cut, err := verifyOnce(ctx, in, opt, tracker, f)
+	if err != nil || first.Severity != SeverityImportant || first.Verdict == VerdictRefuted {
+		return first, capped, cut, err
+	}
+	second, capped2, cut2, err := verifyOnce(ctx, in, opt, tracker, f)
+	if err != nil {
+		return first, capped, cut, err
+	}
+	capped, cut = capped || capped2, cut || cut2
+	out := first
+	switch {
+	case second.Verdict == VerdictRefuted:
+		out.Severity, out.Verdict = SeverityShouldFix, VerdictPlausible
+		out.Reasoning += "\n\nA second check refuted it: " + second.Reasoning
+	case second.Severity != SeverityImportant:
+		// Disagreeing verifiers meet at should_fix: real enough to be a
+		// thread, not agreed enough to hold the merge.
+		out.Severity = SeverityShouldFix
+		if second.Severity == SeverityPreExisting {
+			out.Severity = SeverityPreExisting
+		}
+		out.Reasoning += "\n\nA second check rated it " + string(second.Severity) + ": " + second.Reasoning
+	}
+	if out.Severity != claimed {
+		out.ClaimedSeverity = claimed
+	}
+	return out, capped, cut, nil
+}
+
+// verifyOnce runs one verifier over a finding.
+func verifyOnce(ctx context.Context, in Input, opt Options, tracker *usage.Tracker, f Finding) (_ Finding, capped, cut bool, _ error) {
 	box := &verdictBox{}
 	vt, err := newVerdictTool(box)
 	if err != nil {
@@ -544,12 +581,22 @@ func verifyOne(ctx context.Context, in Input, opt Options, tracker *usage.Tracke
 	if err != nil {
 		return f, false, false, fmt.Errorf("review: verifier for %s:%d: %w", f.File, f.Line, err)
 	}
-	f.Verdict, f.Reasoning = box.get()
+	var sev Severity
+	f.Verdict, sev, f.Reasoning = box.get()
+	if f.Verdict != "" && f.Verdict != VerdictRefuted {
+		if s := settle(f.Severity, sev); s != f.Severity {
+			f.ClaimedSeverity, f.Severity = f.Severity, s
+		}
+	}
 	if f.Verdict == "" {
 		cut = r.Cut
 		// A verifier that never decided has not confirmed anything; the
-		// finding is kept as plausible so it is not lost silently.
+		// finding is kept as plausible so it is not lost silently, and
+		// can't stay important on a rating nobody gave.
 		f.Verdict, f.Reasoning = VerdictPlausible, "The verifier did not reach a verdict."
+		if f.Severity == SeverityImportant {
+			f.ClaimedSeverity, f.Severity = f.Severity, SeverityShouldFix
+		}
 	}
 	return f, r.HitStepCap, cut, nil
 }

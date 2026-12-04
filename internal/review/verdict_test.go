@@ -41,3 +41,23 @@ func TestOutcome(t *testing.T) {
 		t.Errorf("split = %d blocking, %d pre-existing, %d nits; want 1, 1, 2", len(r.Blocking()), len(r.PreExisting()), len(r.Nits()))
 	}
 }
+
+func TestSettleSeverity(t *testing.T) {
+	for _, c := range []struct{ claimed, verified, want Severity }{
+		{SeverityImportant, "", SeverityImportant},
+		{SeverityImportant, SeverityShouldFix, SeverityShouldFix},
+		{SeverityImportant, SeverityNit, SeverityNit},
+		{SeverityShouldFix, SeverityImportant, SeverityShouldFix}, // never raised
+		{SeverityNit, SeverityShouldFix, SeverityNit},
+		{SeverityImportant, SeverityPreExisting, SeverityPreExisting},
+		{SeverityPreExisting, SeverityImportant, SeverityPreExisting},
+	} {
+		if got := settle(c.claimed, c.verified); got != c.want {
+			t.Errorf("settle(%s, %s) = %s, want %s", c.claimed, c.verified, got, c.want)
+		}
+	}
+	r := &Result{Findings: []Finding{{Severity: SeverityShouldFix}, {Severity: SeverityNit}}}
+	if len(r.ShouldFix()) != 1 || r.Outcome() != OutcomeApprove {
+		t.Errorf("should-fix findings don't block: %v, %v", r.ShouldFix(), r.Outcome())
+	}
+}
