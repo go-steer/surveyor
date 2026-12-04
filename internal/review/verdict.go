@@ -50,6 +50,9 @@ func (r *Result) Outcome() Outcome {
 // Blocking returns the kept findings that block approval.
 func (r *Result) Blocking() []Finding { return r.bySeverity(SeverityImportant) }
 
+// ShouldFix returns kept findings worth fixing that don't block.
+func (r *Result) ShouldFix() []Finding { return r.bySeverity(SeverityShouldFix) }
+
 // PreExisting returns kept findings about defects the change did not
 // introduce.
 func (r *Result) PreExisting() []Finding { return r.bySeverity(SeverityPreExisting) }

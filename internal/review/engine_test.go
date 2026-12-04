@@ -130,7 +130,7 @@ func TestReviewFindsThenVerifies(t *testing.T) {
 		if strings.Contains(p, "Bogus claim") {
 			v = "refuted"
 		}
-		return calls(&genai.FunctionCall{ID: "v", Name: "submit_verdict", Args: map[string]any{"verdict": v, "reasoning": "read main.go:3"}})
+		return calls(&genai.FunctionCall{ID: "v", Name: "submit_verdict", Args: map[string]any{"verdict": v, "severity": "important", "reasoning": "read main.go:3"}})
 	}}
 
 	res, err := Review(context.Background(), Input{
@@ -287,7 +287,7 @@ func TestReviewMoreFinders(t *testing.T) {
 		if hasToolResponse(req) {
 			return nil
 		}
-		return calls(&genai.FunctionCall{ID: "v", Name: "submit_verdict", Args: map[string]any{"verdict": "confirmed", "reasoning": "read it"}})
+		return calls(&genai.FunctionCall{ID: "v", Name: "submit_verdict", Args: map[string]any{"verdict": "confirmed", "severity": "important", "reasoning": "read it"}})
 	}}
 	res, err := Review(context.Background(), in, Options{Finder: a, MoreFinders: []adkmodel.LLM{b}, Verifier: confirm})
 	if err != nil {
@@ -326,7 +326,7 @@ func TestReviewSalvagesCappedFinder(t *testing.T) {
 			salvagePrompt = userText(req)
 			return calls(finding("r", "main.go", 1, "important", "Slice index panics on empty input"))
 		}
-		return calls(&genai.FunctionCall{ID: "v", Name: "submit_verdict", Args: map[string]any{"verdict": "confirmed", "reasoning": "read it"}})
+		return calls(&genai.FunctionCall{ID: "v", Name: "submit_verdict", Args: map[string]any{"verdict": "confirmed", "severity": "important", "reasoning": "read it"}})
 	}}
 	res, err := Review(context.Background(), in, Options{Finder: finder, Verifier: verifier, FinderMaxSteps: 2})
 	if err != nil {
@@ -523,5 +523,79 @@ func (c *cutLLM) GenerateContent(ctx context.Context, _ *adkmodel.LLMRequest, _ 
 		c.agent.Load().Interrupt()
 		<-ctx.Done()
 		yield(nil, ctx.Err())
+	}
+}
+
+// The verifier's severity lowers a finding's, and the claim is kept.
+func TestVerifyLowersSeverity(t *testing.T) {
+	root := t.TempDir()
+	mustWrite(t, root+"/main.go", "package main\n")
+	var prompt string
+	verifier := &scriptLLM{step: func(req *adkmodel.LLMRequest) *genai.Content {
+		if hasToolResponse(req) {
+			return nil
+		}
+		prompt = userText(req)
+		return calls(&genai.FunctionCall{ID: "v", Name: "submit_verdict", Args: map[string]any{"verdict": "confirmed", "severity": "should_fix", "reasoning": "needs an unusual config"}})
+	}}
+	in := Input{PR: PullRequest{Repo: "o/r", Number: 1, HeadSHA: "h"}, Workdir: root}
+	f, err := Verify(context.Background(), in, Options{Verifier: verifier}, usage.NewTracker(),
+		Finding{File: "main.go", Line: 1, Severity: SeverityImportant, Summary: "s", FailureScenario: "x"})
+	if err != nil || f.Severity != SeverityShouldFix || f.ClaimedSeverity != SeverityImportant || f.Verdict != VerdictConfirmed {
+		t.Errorf("Verify = %+v, %v; want should_fix, claimed important", f, err)
+	}
+	if !strings.Contains(prompt, "how severe it is") {
+		t.Errorf("verifier prompt doesn't ask for severity:\n%s", prompt)
+	}
+}
+
+// An important finding stays important only when a second verifier
+// agrees.
+func TestVerifyImportantNeedsTwoVerifiers(t *testing.T) {
+	root := t.TempDir()
+	mustWrite(t, root+"/main.go", "package main\n")
+	in := Input{PR: PullRequest{Repo: "o/r", Number: 1, HeadSHA: "h"}, Workdir: root}
+	for _, c := range []struct {
+		name         string
+		second       map[string]any
+		want         Severity
+		wantVerdict  Verdict
+		wantRuns     int32
+		firstVerdict string
+	}{
+		{"both important", map[string]any{"verdict": "confirmed", "severity": "important"}, SeverityImportant, VerdictConfirmed, 2, "confirmed"},
+		{"second says should_fix", map[string]any{"verdict": "confirmed", "severity": "should_fix"}, SeverityShouldFix, VerdictConfirmed, 2, "confirmed"},
+		{"second says nit", map[string]any{"verdict": "plausible", "severity": "nit"}, SeverityShouldFix, VerdictConfirmed, 2, "confirmed"},
+		{"second refutes", map[string]any{"verdict": "refuted"}, SeverityShouldFix, VerdictPlausible, 2, "confirmed"},
+		{"first refutes: no second run", nil, SeverityImportant, VerdictRefuted, 1, "refuted"},
+		{"second never decides", nil, SeverityShouldFix, VerdictConfirmed, 2, "confirmed"},
+		{"first never decides: no second run", nil, SeverityShouldFix, VerdictPlausible, 1, ""},
+	} {
+		var runs atomic.Int32
+		verifier := &scriptLLM{step: func(req *adkmodel.LLMRequest) *genai.Content {
+			if hasToolResponse(req) {
+				return nil
+			}
+			args := map[string]any{"verdict": c.firstVerdict, "severity": "important", "reasoning": "first"}
+			n := runs.Add(1)
+			if n == 2 {
+				args = c.second
+			}
+			if args == nil || args["verdict"] == "" { // never decides
+				return nil
+			}
+			if n == 2 {
+				args["reasoning"] = "second"
+			}
+			return calls(&genai.FunctionCall{ID: "v", Name: "submit_verdict", Args: args})
+		}}
+		f, err := Verify(context.Background(), in, Options{Verifier: verifier}, usage.NewTracker(),
+			Finding{File: "main.go", Line: 1, Severity: SeverityImportant, Summary: "s", FailureScenario: "x"})
+		if err != nil || f.Severity != c.want || f.Verdict != c.wantVerdict || runs.Load() != c.wantRuns {
+			t.Errorf("%s: %s/%s after %d runs, %v; want %s/%s after %d", c.name, f.Severity, f.Verdict, runs.Load(), err, c.want, c.wantVerdict, c.wantRuns)
+		}
+		if c.want == SeverityShouldFix && c.wantRuns == 2 && (f.ClaimedSeverity != SeverityImportant || !strings.Contains(f.Reasoning, "second")) {
+			t.Errorf("%s: a downgrade should keep the claim and say why: %+v", c.name, f)
+		}
 	}
 }

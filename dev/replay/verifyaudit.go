@@ -47,7 +47,11 @@ type AuditItem struct {
 	Reviewer string         `json:"reviewer"` // who reported it
 	Label    string         `json:"label"`    // the judge's: real, nit, false_positive
 	Finding  review.Finding `json:"finding"`
+	// Deserved is the judge's severity (blocking, non-blocking, nit or
+	// none), for a severity audit; Severity is the verifier's.
+	Deserved string         `json:"deserved,omitempty"`
 	Verdict  string         `json:"verdict"`
+	Severity string         `json:"severity,omitempty"`
 	Reason   string         `json:"reason"`
 	CostUSD  float64        `json:"cost_usd"`
 	Error    string         `json:"error,omitempty"`
@@ -60,6 +64,8 @@ func cmdVerifyAudit(ctx context.Context, args []string, stdout, stderr io.Writer
 	fs := flag.NewFlagSet("verify-audit", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	dirs := fs.String("dirs", "", "comma-separated judged replay directories to draw findings from")
+	itemsFile := fs.String("items", "", "instead of --dirs: a JSON file of findings to verify (AuditItem, with head_sha and finding set)")
+	work := fs.String("work", "", "with --items: directory for checkouts (one per head)")
 	out := fs.String("out", "", "output JSON file (resumable: items already in it are skipped)")
 	nReal := fs.Int("real", 40, "real findings to sample (all false alarms are used)")
 	nNit := fs.Int("nit", 10, "nits to sample")
@@ -71,10 +77,16 @@ func cmdVerifyAudit(ctx context.Context, args []string, stdout, stderr io.Writer
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *dirs == "" || *out == "" {
-		return errors.New("--dirs and --out are required")
+	if (*dirs == "") == (*itemsFile == "") || *out == "" || (*itemsFile != "" && *work == "") {
+		return errors.New("--out and one of --dirs or --items (with --work) are required")
 	}
-	items, err := auditSample(strings.Split(*dirs, ","), *nReal, *nNit)
+	var items []auditSource
+	var err error
+	if *itemsFile != "" {
+		items, err = auditItems(*itemsFile, *work)
+	} else {
+		items, err = auditSample(strings.Split(*dirs, ","), *nReal, *nNit)
+	}
 	if err != nil {
 		return err
 	}
@@ -146,13 +158,21 @@ func cmdVerifyAudit(ctx context.Context, args []string, stdout, stderr io.Writer
 			defer func() { <-sem }()
 			item := it.item
 			item.Model, item.Level = *model, *level
+			// An --items record may hold an earlier run's outcome.
+			item.Verdict, item.Reason, item.Severity, item.CostUSD, item.Error = "", "", "", 0, ""
 			in, err := input(it)
 			if err == nil {
 				tracker := usage.NewTracker()
 				f := item.Finding
 				f.Verdict, f.Reasoning = "", ""
+				// Replay from the finder's claim, not an earlier verifier's
+				// downgrade, which settle would otherwise keep.
+				if f.ClaimedSeverity != "" {
+					f.Severity, f.ClaimedSeverity = f.ClaimedSeverity, ""
+				}
 				f, err = review.Verify(ctx, *in, opt, tracker, f)
 				item.Verdict, item.Reason, item.CostUSD = string(f.Verdict), f.Reasoning, tracker.Totals().CostUSD
+				item.Severity = string(f.Severity)
 			}
 			if err != nil {
 				item.Error = err.Error()
@@ -201,6 +221,25 @@ type auditSource struct {
 
 func auditKey(a AuditItem) string {
 	return fmt.Sprintf("%s#%d@%s|%s|%s|%d|%s", a.Repo, a.PR, a.HeadSHA, a.Reviewer, a.Finding.File, a.Finding.Line, a.Finding.Summary)
+}
+
+// auditItems reads findings to verify from a file. Each head gets its own
+// checkout under work, so findings from several heads of one pull request
+// can be verified at once.
+func auditItems(file, work string) ([]auditSource, error) {
+	var items []AuditItem
+	if err := readJSON(file, &items); err != nil {
+		return nil, err
+	}
+	var out []auditSource
+	for _, it := range items {
+		if it.Repo == "" || it.PR == 0 || it.HeadSHA == "" {
+			return nil, fmt.Errorf("%s: an item needs repo, pr and head_sha: %+v", file, it)
+		}
+		c := Case{Repo: it.Repo, Number: it.PR, HeadSHA: it.HeadSHA}
+		out = append(out, auditSource{dir: filepath.Join(work, it.HeadSHA), c: c, item: it})
+	}
+	return out, nil
 }
 
 // auditSample collects every judged false alarm and a seeded sample of real
@@ -277,9 +316,45 @@ func printAudit(w io.Writer, items []AuditItem, model, level string) {
 		}
 	}
 	_, _ = fmt.Fprintf(w, "Verifier %s at %s on judged findings ($%.2f):\n\n| judge's label | findings | refuted | plausible | confirmed | failed |\n|---|---|---|---|---|---|\n", model, level, cost)
-	for _, l := range []string{"false_positive", "nit", "real"} {
+	for _, l := range []string{"false_positive", "minor", "nit", "real"} {
 		if r := rows[l]; r != nil {
 			_, _ = fmt.Fprintf(w, "| %s | %d | %d (%s) | %d | %d | %d |\n", l, r.n, r.refuted, pct(r.refuted, r.n), r.plausible, r.confirmed, r.failed)
 		}
+	}
+	printSeverityAudit(w, items)
+}
+
+// printSeverityAudit tabulates the verifier's severity against the
+// judge's, for items that carry one.
+func printSeverityAudit(w io.Writer, items []AuditItem) {
+	cols := []string{"refuted", "important", "should_fix", "nit", "pre_existing"}
+	rows := map[string]map[string]int{}
+	for _, it := range items {
+		if it.Deserved == "" || it.Error != "" {
+			continue
+		}
+		col := it.Severity
+		if it.Verdict == string(review.VerdictRefuted) {
+			col = "refuted"
+		}
+		if rows[it.Deserved] == nil {
+			rows[it.Deserved] = map[string]int{}
+		}
+		rows[it.Deserved][col]++
+	}
+	if len(rows) == 0 {
+		return
+	}
+	_, _ = fmt.Fprintf(w, "\nSeverity after verification, by the judge's severity:\n\n| judge | %s |\n|---|%s\n", strings.Join(cols, " | "), strings.Repeat("---|", len(cols)))
+	for _, d := range []string{"blocking", "non-blocking", "nit", "none"} {
+		r := rows[d]
+		if r == nil {
+			continue
+		}
+		cells := make([]string, len(cols))
+		for i, c := range cols {
+			cells[i] = fmt.Sprint(r[c])
+		}
+		_, _ = fmt.Fprintf(w, "| %s | %s |\n", d, strings.Join(cells, " | "))
 	}
 }

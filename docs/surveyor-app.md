@@ -310,6 +310,39 @@ strongest pair measured (93 of 126 defects, 19 of 25 known bugs).
 - **Changing the lanes:** `SURVEYOR_LANES` in `deploy/surveyor.yaml`, as
   `lane=model:style,...;...` (default in `route.DefaultLanes`).
 
+## Severity
+
+A finding is one of:
+- **important (blocking).** A defect the change introduces that ordinary
+  use will reach, with a serious result: a security or permission hole,
+  data loss or corruption, a crash, hang or leak in normal operation, a
+  wrong result people rely on, a broken build, test, migration or
+  contract, or money or quota spent past a limit meant to stop it. Only
+  these make the outcome "request changes".
+- **should fix.** Real and worth fixing, but not worth holding the merge:
+  an unusual trigger, a milder result, easy to notice and recover from, or
+  only diagnostics, docs, tests or marginal performance. Posted as a
+  thread marked "should fix, not blocking".
+- **nit** and **pre-existing,** listed in the review body.
+
+The finder proposes a severity and the verifier decides it, by the same
+criteria. The verifier may lower it, never raise it, and must give one for
+any finding it doesn't refute. A finding still important after that gets a
+second, independent verifier, and stays important only if that one agrees;
+otherwise it is should fix (pre-existing if the second says so).
+
+Why: in shadow mode, 143 findings were posted as blocking, and a judge
+found only 10 of them deserved to block. Replaying the verifier over those
+findings with these criteria kept 3–5 as important; most of the rest
+became should fix. One verifier's severity call varied between runs (2 of
+19 findings important in either of two runs were important in both),
+hence the second check. Where the line sits is a judgment call: the
+maintainer reviewed the disputed findings (2026-12-04) and agreed that
+spend-cap bypasses through normal features block, while opt-in and
+edge-case defects are should fix. Since core-agent requires every review
+thread to be resolved before merging, a should-fix thread still has to be
+answered; severity decides only whether surveyor requests changes.
+
 ## Re-reviews
 
 Reviewing every push in full was the main cost in the first two days of

@@ -104,7 +104,7 @@ func verifierPrompt(in Input, f Finding) string {
 		b.WriteString("The diff does not touch this file; the claim is about code the change depends on.\n\n")
 	}
 	dependencyNote(&b, in)
-	b.WriteString("Decide whether the problem is real and call submit_verdict.")
+	b.WriteString("Decide whether the problem is real and how severe it is, and call submit_verdict.")
 	return b.String()
 }
 

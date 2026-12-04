@@ -203,7 +203,7 @@ func printMarkdown(w io.Writer, p review.PullRequest, res *review.Result) {
 	for _, sec := range []struct {
 		title    string
 		findings []review.Finding
-	}{{"Blocking", res.Blocking()}, {"Pre-existing", res.PreExisting()}} {
+	}{{"Blocking", res.Blocking()}, {"Should fix (not blocking)", res.ShouldFix()}, {"Pre-existing", res.PreExisting()}} {
 		if len(sec.findings) == 0 {
 			continue
 		}
