@@ -36,6 +36,9 @@ import (
 	"github.com/go-steer/surveyor/internal/vertex"
 )
 
+// serveVerifyModel is serve's default verifier, for every lane.
+const serveVerifyModel = "claude-sonnet-5-5"
+
 // serve runs the webhook service for the go-steer-surveyor App in shadow
 // mode (docs/surveyor-app.md). Every setting has a SURVEYOR_* environment
 // default so the Kubernetes manifest needs no arguments.
@@ -50,7 +53,7 @@ func serve(ctx context.Context, args []string, stderr io.Writer) int {
 	project := fs.String("project", envOr("SURVEYOR_PROJECT", "go-steer-drydock"), "GCP project for Vertex AI")
 	region := fs.String("region", envOr("SURVEYOR_REGION", "global"), "Vertex AI region")
 	lanesSpec := fs.String("lanes", envOr("SURVEYOR_LANES", route.DefaultLanes), "finder passes per review lane: lane=model:style,...;... (lanes light, default, deep)")
-	verifyModel := fs.String("verify-model", envOr("SURVEYOR_VERIFY_MODEL", "claude-sonnet-5-5"), "verifier model, all lanes")
+	verifyModel := fs.String("verify-model", envOr("SURVEYOR_VERIFY_MODEL", serveVerifyModel), "verifier model, all lanes")
 	authors := fs.String("authors", os.Getenv("SURVEYOR_AUTHORS"), "comma-separated logins to review (empty: everyone)")
 	workers := fs.Int("workers", envInt("SURVEYOR_WORKERS", 2), "reviews at once")
 	reviewTimeout := fs.Duration("review-timeout", envDuration("SURVEYOR_REVIEW_TIMEOUT", 45*time.Minute), "time limit for one review, retries included")

@@ -32,6 +32,16 @@ bin/replay report  --dir $D > $D/report.md
      introducing PR's merge commit.
 3. **Reviewers.**
    - **`surveyor`** runs `surveyor review --json` at its defaults.
+   - **Production lanes:** `--surveyor-args "--lane auto ..."` runs the
+     finder passes `surveyor serve` runs for the pull request's lane, with
+     serve's verifier (`--lane light|default|deep` forces a lane; `--lanes`
+     overrides the lane spec). `--lane auto` routes with the pull request's
+     base commit's `.github/surveyor.yaml`; `--route-config file` routes
+     with that file instead, so old pull requests replay under one fixed
+     config. The JSON result records the routing decision under `lane`,
+     including a base config that didn't parse and was ignored. The
+     pull request's labels (`review:deep`) are read as they are at replay
+     time, not as they were when it merged.
    - **`claude-code`** runs `claude -p "/code-review high <PR URL>"`:
      - It runs in a checkout of the PR's head.
      - Edits, PR comments, reviews and pushes are disallowed.
