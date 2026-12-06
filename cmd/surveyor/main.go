@@ -42,6 +42,7 @@ import (
 	adkmodel "google.golang.org/adk/v2/model"
 
 	"github.com/go-steer/surveyor/internal/review"
+	"github.com/go-steer/surveyor/internal/route"
 	"github.com/go-steer/surveyor/internal/source"
 	"github.com/go-steer/surveyor/internal/vertex"
 )
@@ -83,6 +84,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	asJSON := fs.Bool("json", false, "print the result as JSON")
 	keep := fs.Bool("keep", false, "keep the checkout and print its path")
 	deps := fs.Bool("deps", true, "download Go modules into surveyor's own cache so the review can read dependency source")
+	lane := fs.String("lane", "", "run a review lane's finder passes, as surveyor serve does: auto (route the pull request, reading .github/surveyor.yaml from its base), light, default or deep; replaces --model, --also-model and --finder-style")
+	lanesSpec := fs.String("lanes", route.DefaultLanes, "finder passes per lane, for --lane: lane=model:style,...;...")
+	routeConfig := fs.String("route-config", "", "for --lane auto: route with this routing config file instead of the base's .github/surveyor.yaml (to replay old pull requests under today's config)")
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
@@ -90,8 +94,35 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintln(stderr, "surveyor: --repo and --pr are required")
 		return 2
 	}
+	switch *lane {
+	case "", "auto", route.Light, route.Default, route.Deep:
+	default:
+		_, _ = fmt.Fprintf(stderr, "surveyor: --lane %q: want auto, %s, %s or %s\n", *lane, route.Light, route.Default, route.Deep)
+		return 2
+	}
+	var fixedRoute *route.Config
+	if *routeConfig != "" {
+		if *lane != "auto" {
+			_, _ = fmt.Fprintln(stderr, "surveyor: --route-config needs --lane auto")
+			return 2
+		}
+		data, err := os.ReadFile(*routeConfig)
+		if err == nil {
+			var c route.Config
+			if c, err = route.ParseConfig(data); err == nil {
+				fixedRoute = &c
+			}
+		}
+		if err != nil {
+			// A file asked for by name must be used, not skipped.
+			return fail(stderr, fmt.Errorf("--route-config: %w", err))
+		}
+	}
 	if *verifyModel == "" {
 		*verifyModel = *model
+		if *lane != "" {
+			*verifyModel = serveVerifyModel
+		}
 	}
 
 	src := &source.Client{Token: githubToken(ctx)}
@@ -140,31 +171,81 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(stderr, err)
 	}
-	finder, err := claude.Model(ctx, *model)
-	if err != nil {
-		return fail(stderr, err)
-	}
-	var more []adkmodel.LLM
-	for _, name := range strings.Split(*alsoModels, ",") {
-		if name = strings.TrimSpace(name); name == "" {
-			continue
+	var (
+		passes   []review.Pass
+		decision *route.Decision
+	)
+	if *lane != "" {
+		d := route.Decision{Lane: *lane, Reasons: []string{"--lane " + *lane}}
+		if *lane == "auto" {
+			var ignored string
+			cfg := fixedRoute
+			if cfg == nil {
+				data, err := src.FileAt(ctx, *repo, p.BaseSHA, route.ConfigFile)
+				if err != nil {
+					return fail(stderr, fmt.Errorf("reading the routing config: %w", err))
+				}
+				c, cerr := route.ParseConfig(data)
+				if cerr != nil {
+					// As serve does: ignore a broken config, route by the
+					// built-in rules, and say so in the decision.
+					_, _ = fmt.Fprintf(stderr, "surveyor: ignoring %s: %v\n", route.ConfigFile, cerr)
+					c = route.Config{}
+					ignored = "ignored " + route.ConfigFile + ": " + cerr.Error()
+				}
+				cfg = &c
+			}
+			d = route.Route(p.Diff, p.Labels, *cfg)
+			if ignored != "" {
+				d.Reasons = append(d.Reasons, ignored)
+			}
 		}
-		m, err := claude.Model(ctx, name)
+		lanes, err := openLanes(ctx, claude, *lanesSpec)
 		if err != nil {
 			return fail(stderr, err)
 		}
-		more = append(more, m)
+		if passes = lanes[d.Lane]; len(passes) == 0 {
+			return fail(stderr, fmt.Errorf("lane %s has no finder passes", d.Lane))
+		}
+		decision = &d
+		_, _ = fmt.Fprintf(stderr, "surveyor: lane %s\n", d.String())
+	}
+	// A lane's passes replace --model and --also-model, so those models
+	// are opened only without --lane: an unused model must not stop the
+	// review.
+	var (
+		finder adkmodel.LLM
+		more   []adkmodel.LLM
+	)
+	if len(passes) == 0 {
+		if finder, err = claude.Model(ctx, *model); err != nil {
+			return fail(stderr, err)
+		}
+		for _, name := range strings.Split(*alsoModels, ",") {
+			if name = strings.TrimSpace(name); name == "" {
+				continue
+			}
+			m, err := claude.Model(ctx, name)
+			if err != nil {
+				return fail(stderr, err)
+			}
+			more = append(more, m)
+		}
 	}
 	verifier := finder
-	if *verifyModel != *model {
+	if finder == nil || *verifyModel != *model {
 		if verifier, err = claude.Model(ctx, *verifyModel); err != nil {
 			return fail(stderr, err)
 		}
 	}
 
-	_, _ = fmt.Fprintf(stderr, "surveyor: reviewing %s#%d (%s) with %s\n", *repo, *pr, short(p.HeadSHA), *model)
+	finderNames := *model
+	if decision != nil {
+		finderNames = "lane " + decision.Lane
+	}
+	_, _ = fmt.Fprintf(stderr, "surveyor: reviewing %s#%d (%s) with %s\n", *repo, *pr, short(p.HeadSHA), finderNames)
 	res, err := review.Review(ctx, review.Input{PR: p, Workdir: dir, Rules: rules, ReadOnlyRoots: readOnly}, review.Options{
-		Finder: finder, Verifier: verifier, MoreFinders: more,
+		Finder: finder, Verifier: verifier, MoreFinders: more, Passes: passes,
 		FinderLevel: *level, VerifierLevel: *verifyLevel,
 		FinderStyle: *finderStyle, FinderMaxSteps: *finderSteps, VerifierMaxSteps: *verifySteps,
 		Pricing: claude.Pricing, Backends: claude.Backends(),
@@ -177,8 +258,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		enc.SetIndent("", "  ")
 		out := struct {
 			*review.Result
-			Outcome review.Outcome `json:"outcome"`
-		}{res, res.Outcome()}
+			Outcome review.Outcome  `json:"outcome"`
+			Lane    *route.Decision `json:"lane,omitempty"`
+		}{res, res.Outcome(), decision}
 		if err := enc.Encode(out); err != nil {
 			return fail(stderr, err)
 		}
