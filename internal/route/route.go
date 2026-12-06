@@ -21,9 +21,9 @@
 //   - default: everything else.
 //
 // Deep wins over light: a repository's light paths never hide a sensitive
-// file. Repositories add their own paths in
-// .github/surveyor.yaml, read from the base commit so a pull request
-// cannot reroute its own review. Nothing a pull request can do moves it
+// file. Repositories add their own paths in .github/surveyor.yaml, read
+// from the default branch tip so a pull request cannot reroute its own
+// review and one branched long ago is routed by today's config. Nothing a pull request can do moves it
 // to a cheaper lane than the built-in rules give.
 package route
 
@@ -49,8 +49,8 @@ const (
 // DeepLabel on a pull request asks for the deep lane.
 const DeepLabel = "review:deep"
 
-// ConfigFile is the repository's surveyor settings, read from the base
-// commit.
+// ConfigFile is the repository's surveyor settings (routing here, review
+// rules in package rules), read from the default branch tip.
 const ConfigFile = ".github/surveyor.yaml"
 
 // Thresholds above which a change goes deep. Lines are added plus removed;
@@ -314,6 +314,20 @@ func (rs ruleSet) match(p string) bool {
 		}
 	}
 	return false
+}
+
+// Matcher reports whether a path matches any of patterns, in the routing
+// config's pattern syntax: a pattern without a slash matches a base name
+// or any directory name on the path; one with a slash matches the whole
+// path, with ** spanning directories.
+func Matcher(patterns []string) (func(path string) bool, error) {
+	for _, p := range patterns {
+		if _, err := compile(p); err != nil {
+			return nil, err
+		}
+	}
+	rs := rules(patterns)
+	return rs.match, nil
 }
 
 // compile turns a glob into an anchored, case-insensitive regexp: ** spans

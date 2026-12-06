@@ -84,9 +84,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	asJSON := fs.Bool("json", false, "print the result as JSON")
 	keep := fs.Bool("keep", false, "keep the checkout and print its path")
 	deps := fs.Bool("deps", true, "download Go modules into surveyor's own cache so the review can read dependency source")
-	lane := fs.String("lane", "", "run a review lane's finder passes, as surveyor serve does: auto (route the pull request, reading .github/surveyor.yaml from its base), light, default or deep; replaces --model, --also-model and --finder-style")
+	lane := fs.String("lane", "", "run a review lane's finder passes, as surveyor serve does: auto (route the pull request, reading .github/surveyor.yaml from the default branch), light, default or deep; replaces --model, --also-model and --finder-style")
 	lanesSpec := fs.String("lanes", route.DefaultLanes, "finder passes per lane, for --lane: lane=model:style,...;...")
-	routeConfig := fs.String("route-config", "", "for --lane auto: route with this routing config file instead of the base's .github/surveyor.yaml (to replay old pull requests under today's config)")
+	routeConfig := fs.String("route-config", "", "for --lane auto: route with this routing config file instead of the default branch's .github/surveyor.yaml")
+	rulesConfig := fs.String("rules-config", "", "review against the rules, principles and playbook in this file instead of the default branch's .github/surveyor.yaml (documents it names are still read from the default branch)")
+	orgRules := fs.String("org-rules", "", "use this file as the organisation rules instead of surveyor.yaml in the owner's .github repository")
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
@@ -167,6 +169,17 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	codified, err := loadRules(ctx, src, *repo, *rulesConfig, *orgRules)
+	if err != nil {
+		return fail(stderr, err)
+	}
+	for _, w := range codified.Warnings {
+		_, _ = fmt.Fprintf(stderr, "surveyor: review rules: %s\n", w)
+	}
+	if !codified.Empty() {
+		_, _ = fmt.Fprintf(stderr, "surveyor: %d review rules, %d principles documents%s\n", len(codified.Rules), len(codified.Principles), map[bool]string{true: ", a playbook"}[codified.Playbook != nil])
+	}
+
 	claude, err := vertex.Open(*project, *region)
 	if err != nil {
 		return fail(stderr, err)
@@ -181,7 +194,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			var ignored string
 			cfg := fixedRoute
 			if cfg == nil {
-				data, err := src.FileAt(ctx, *repo, p.BaseSHA, route.ConfigFile)
+				data, err := src.FileAt(ctx, *repo, "", route.ConfigFile)
 				if err != nil {
 					return fail(stderr, fmt.Errorf("reading the routing config: %w", err))
 				}
@@ -244,7 +257,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		finderNames = "lane " + decision.Lane
 	}
 	_, _ = fmt.Fprintf(stderr, "surveyor: reviewing %s#%d (%s) with %s\n", *repo, *pr, short(p.HeadSHA), finderNames)
-	res, err := review.Review(ctx, review.Input{PR: p, Workdir: dir, Rules: rules, ReadOnlyRoots: readOnly}, review.Options{
+	res, err := review.Review(ctx, review.Input{PR: p, Workdir: dir, Rules: rules, Codified: codified, ReadOnlyRoots: readOnly}, review.Options{
 		Finder: finder, Verifier: verifier, MoreFinders: more, Passes: passes,
 		FinderLevel: *level, VerifierLevel: *verifyLevel,
 		FinderStyle: *finderStyle, FinderMaxSteps: *finderSteps, VerifierMaxSteps: *verifySteps,

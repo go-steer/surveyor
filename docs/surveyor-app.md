@@ -334,7 +334,8 @@ strongest pair measured (93 of 126 defects, 19 of 25 known bugs).
     `changelog.d/**`, `LICENSE`, `go.sum`, `*.pb.go`, `*_gen.go` and
     `zz_generated*`.
 - **A repository adds its own paths** in `.github/surveyor.yaml`, read from
-  the base commit, so a pull request can't reroute its own review:
+  the default branch tip, so a pull request can't reroute its own review
+  and one branched long ago is routed by today's config:
 
   ```yaml
   routing:
@@ -354,6 +355,68 @@ strongest pair measured (93 of 126 defects, 19 of 25 known bugs).
   rules plus its config put 15% in light, 46% in default and 39% in deep.
 - **Changing the lanes:** `SURVEYOR_LANES` in `deploy/surveyor.yaml`, as
   `lane=model:style,...;...` (default in `route.DefaultLanes`).
+
+## Rules
+
+Codified review rules are the lessons of earlier reviews, written down so
+every later review applies them. They come in two layers, both read from
+the default branch tip: a pull request can't rewrite the rules it is
+reviewed against, and one branched long ago still gets today's rules.
+
+- **Organisation rules** apply to every repository of the owner. They live
+  in `surveyor.yaml` at the root of the owner's `.github` repository
+  (`go-steer/.github`), under `rules:`.
+- **Repository rules** add to them, under `rules:` in the repository's
+  `.github/surveyor.yaml`.
+
+```yaml
+rules:
+  - id: ctx-first                  # kebab-case, unique; findings cite it
+    severity: should_fix           # the most a finding under it can be:
+                                   # important, should_fix (default) or nit
+    paths: ["*.go"]                # only changes touching these; routing's
+                                   # pattern syntax; empty = every change
+    rule: Pass context.Context as the first argument.
+    why: Cancellation must reach every call that can block.
+    bad: "func Load(name string, ctx context.Context)"
+    good: "func Load(ctx context.Context, name string)"
+    origin: [https://github.com/go-steer/core-agent/pull/1601#discussion_r123]
+    overridable: false             # organisation rules only (below)
+```
+
+- **Size limits.** A rule's text (rule, why, bad and good) can be up to
+  4 KiB, and a layer's rules up to 48 KiB together. Every finder prompt
+  carries them beside the diff. A layer over a limit doesn't parse, so it
+  is skipped with a warning.
+- **Repositories can't weaken organisation rules.** A repository rule with
+  an organisation rule's id replaces it only if that rule says
+  `overridable: true`; `disable_rules: [id, ...]` turns off only overridable
+  rules. Anything else is ignored, with a warning in the service log.
+- **A finding that breaks a rule cites it.** The finder sees the rules for
+  the files the change touches and puts the rule's id on its finding. A
+  rule caps the finding's severity, so a nit rule never blocks; the
+  verifier checks the breach against the rule's text. The comment names
+  the rule and links its first `origin`. An id that isn't one of the
+  change's rules is sent back to the finder to fix.
+- **Design principles.** `principles: [docs/DESIGN.md, ...]` (up to 8
+  documents, 64 KiB each) gives the finder design documents to hold the
+  change to. A finding that a change goes against one must quote the
+  passage, and surveyor checks the quote is in the document (ignoring
+  whitespace and emphasis) before accepting it: a preference with no
+  passage behind it isn't a finding. The comment quotes the passage.
+- **Review playbook.** `playbook: docs/review.md` names a rulebook: how the
+  maintainers want changes reviewed. The finder follows it like
+  `AGENTS.md`.
+- **A broken file is skipped, not fatal.** A layer that doesn't parse is
+  ignored with a warning, and the other layer still applies. An
+  organisation `.github` repository the App can't read (GitHub answers 404
+  for it as for a missing one) is warned about too, rather than taken to
+  mean the organisation has no rules. Failing to
+  read the files fails the review, which is retried: a review without its
+  rules would pass what they forbid.
+- **Trying rules before they land:** `surveyor review --rules-config file`
+  stands in for the repository's `.github/surveyor.yaml`, and `--org-rules
+  file` for the organisation's file.
 
 ## Severity
 

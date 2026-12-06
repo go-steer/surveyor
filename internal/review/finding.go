@@ -23,6 +23,8 @@ import (
 	adkagent "google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
+
+	"github.com/go-steer/surveyor/internal/rules"
 )
 
 // Severity says whether a finding should block approval.
@@ -66,6 +68,14 @@ type Finding struct {
 	Category        string   `json:"category"`
 	Summary         string   `json:"summary"`
 	FailureScenario string   `json:"failure_scenario"`
+	// Rule is the review rule the finding cites, by id (package rules).
+	Rule string `json:"rule,omitempty"`
+	// RuleOrigin links a review thread the rule was learned from.
+	RuleOrigin string `json:"rule_origin,omitempty"`
+	// Principle is the design document the finding cites, and Quote the
+	// passage from it, checked to be there verbatim.
+	Principle string `json:"principle,omitempty"`
+	Quote     string `json:"quote,omitempty"`
 
 	// Set by verification.
 	Verdict   Verdict `json:"verdict,omitempty"`
@@ -85,6 +95,9 @@ type reportArgs struct {
 	Category        string `json:"category" jsonschema:"One short kebab-case word for the kind of problem, e.g. correctness, concurrency, security, error-handling, test-coverage, docs."`
 	Summary         string `json:"summary" jsonschema:"The defect in one sentence."`
 	FailureScenario string `json:"failure_scenario" jsonschema:"The concrete inputs or state and the wrong result they produce, traced through the code you read."`
+	Rule            string `json:"rule,omitempty" jsonschema:"Only when the change breaks one of the review rules you were given: that rule's id. Empty otherwise."`
+	Principle       string `json:"principle,omitempty" jsonschema:"Only when the change goes against one of the design principles documents you were given: that document's path. Empty otherwise."`
+	Quote           string `json:"quote,omitempty" jsonschema:"With principle: the passage the change goes against, copied exactly from the document (a sentence or two). The failure scenario must then say how the change breaks it."`
 }
 
 type reportResult struct {
@@ -118,7 +131,62 @@ func (s *findingSink) all() []Finding {
 	return append([]Finding(nil), s.findings...)
 }
 
-func newReportTool(sink *findingSink) (tool.Tool, error) {
+// cite checks a finding's citations against the rules the review was
+// given, so a finding can't lean on a rule that doesn't apply or a
+// passage that isn't there. A rule caps the finding's severity: a nit
+// rule never blocks. The error goes back to the finder to correct.
+func cite(f *Finding, in reportArgs, set *rules.Set, applicable []rules.Rule) error {
+	if id := strings.TrimSpace(in.Rule); id != "" {
+		var r rules.Rule
+		ok := false
+		for _, a := range applicable {
+			if a.ID == id {
+				r, ok = a, true
+				break
+			}
+		}
+		if !ok {
+			return fmt.Errorf("rule %q is not one of the review rules for this change; leave rule empty or use an id from the list", id)
+		}
+		f.Rule = id
+		if len(r.Origin) > 0 {
+			f.RuleOrigin = r.Origin[0]
+		}
+		if f.Severity != SeverityPreExisting && introducedRank(f.Severity) > introducedRank(Severity(r.Severity)) {
+			f.ClaimedSeverity, f.Severity = f.Severity, Severity(r.Severity)
+		}
+	}
+	if path := strings.TrimSpace(in.Principle); path != "" {
+		d, ok := set.Principle(path)
+		if !ok {
+			return fmt.Errorf("principle %q is not one of the design principles documents; leave principle empty or use a path from the list", path)
+		}
+		quote := strings.TrimSpace(in.Quote)
+		if !d.Quotes(quote) {
+			return fmt.Errorf("the quote is not in %s; copy the passage exactly, or leave principle and quote empty if no passage applies", path)
+		}
+		f.Principle, f.Quote = path, quote
+	} else if strings.TrimSpace(in.Quote) != "" {
+		return errors.New("a quote needs the principle it comes from")
+	}
+	return nil
+}
+
+// introducedRank orders the severities of defects a change introduces:
+// nit, should_fix, important.
+func introducedRank(s Severity) int {
+	switch s {
+	case SeverityImportant:
+		return 3
+	case SeverityShouldFix:
+		return 2
+	case SeverityNit:
+		return 1
+	}
+	return 0
+}
+
+func newReportTool(sink *findingSink, set *rules.Set, applicable []rules.Rule) (tool.Tool, error) {
 	return functiontool.New(functiontool.Config{
 		Name: "report_finding",
 		Description: "Record one problem in the change. Call it once per distinct problem, " +
@@ -139,6 +207,9 @@ func newReportTool(sink *findingSink) (tool.Tool, error) {
 		}
 		if f.File == "" || f.Summary == "" || f.FailureScenario == "" {
 			return reportResult{}, errors.New("file, summary and failure_scenario are required")
+		}
+		if err := cite(&f, in, set, applicable); err != nil {
+			return reportResult{}, err
 		}
 		return reportResult{Recorded: sink.add(f)}, nil
 	})

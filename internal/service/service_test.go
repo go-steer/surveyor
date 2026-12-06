@@ -317,12 +317,13 @@ func TestBuildReview(t *testing.T) {
 	}
 }
 
-// route reads the routing config from the base commit; a broken config
-// is ignored with a reason rather than failing the review.
+// route reads the routing config from the default branch tip, never the
+// pull request's base; a broken config is ignored with a reason rather
+// than failing the review.
 func TestReviewerRoute(t *testing.T) {
 	config := "routing:\n  deep_paths: [pkg/models/**]\n"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/repos/o/r/contents/.github/surveyor.yaml" || r.URL.Query().Get("ref") != "base1" {
+		if r.URL.Path != "/repos/o/r/contents/.github/surveyor.yaml" || r.URL.Query().Has("ref") || config == "" {
 			http.NotFound(w, r)
 			return
 		}
@@ -334,13 +335,13 @@ func TestReviewerRoute(t *testing.T) {
 	p := review.PullRequest{Repo: "o/r", BaseSHA: "base1", Diff: "diff --git a/pkg/models/a.go b/pkg/models/a.go\n--- a/pkg/models/a.go\n+++ b/pkg/models/a.go\n@@ -1 +1,2 @@\n x\n+y\n"}
 	d, err := rv.route(context.Background(), slog.Default(), src, p)
 	if err != nil || d.Lane != route.Deep {
-		t.Errorf("with the base config: %v, %v; want deep", d, err)
+		t.Errorf("with the default branch's config: %v, %v; want deep", d, err)
 	}
 	config = "routing: ["
 	if d, err := rv.route(context.Background(), slog.Default(), src, p); err != nil || d.Lane != route.Default || !strings.Contains(d.String(), "ignored .github/surveyor.yaml") {
 		t.Errorf("with a broken config: %v, %v; want default, noting the config was ignored", d, err)
 	}
-	p.BaseSHA = "other"
+	config = ""
 	if d, err := rv.route(context.Background(), slog.Default(), src, p); err != nil || d.Lane != route.Default {
 		t.Errorf("with no config: %v, %v; want default", d, err)
 	}
@@ -691,5 +692,29 @@ func TestCheckRerunPrefersExternalID(t *testing.T) {
 		if err != nil || j == nil || j.Number != tc.want {
 			t.Errorf("%s: job %+v, err %v; want PR %d", tc.name, j, err, tc.want)
 		}
+	}
+}
+
+// A finding that cites a rule or principle says so, linking where the
+// rule was learned; one-line findings carry the rule's id.
+func TestCitation(t *testing.T) {
+	f := review.Finding{Summary: "ctx second", FailureScenario: "x", Verdict: review.VerdictConfirmed,
+		Rule: "ctx-first", RuleOrigin: "https://github.com/o/r/pull/1#discussion_r1"}
+	if got := findingText(f); !strings.Contains(got, "Rule: `ctx-first` ([learned here](https://github.com/o/r/pull/1#discussion_r1))") {
+		t.Errorf("finding text = %q", got)
+	}
+	f.RuleOrigin = "javascript:alert(1)"
+	if got := findingText(f); strings.Contains(got, "learned here") {
+		t.Errorf("a non-https origin should not be linked: %q", got)
+	}
+	f = review.Finding{Summary: "writes outside", FailureScenario: "x", Principle: "docs/DESIGN.md", Quote: "Tools never\nwrite outside."}
+	if got := shouldFixText(f); !strings.Contains(got, "Principle, from `docs/DESIGN.md`: “Tools never write outside.”") {
+		t.Errorf("should-fix text = %q", got)
+	}
+	if got := ruleTag(review.Finding{Rule: "ctx-first"}); got != " (rule `ctx-first`)" {
+		t.Errorf("rule tag = %q", got)
+	}
+	if findingText(review.Finding{Summary: "s", FailureScenario: "x"}) != "**s** ()\n\nx" {
+		t.Error("an uncited finding's text should be unchanged")
 	}
 }

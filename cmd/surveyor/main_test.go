@@ -58,3 +58,44 @@ func TestRunRouteConfig(t *testing.T) {
 		}
 	}
 }
+
+type mapFetcher map[string]string
+
+func (m mapFetcher) FileAt(_ context.Context, repo, ref, name string) ([]byte, error) {
+	if s, ok := m[repo+":"+name]; ok && ref == "" {
+		return []byte(s), nil
+	}
+	return nil, nil
+}
+
+// --rules-config and --org-rules stand in for the default branch's files;
+// documents they name still come from the repository.
+func TestLoadRulesOverlay(t *testing.T) {
+	dir := t.TempDir()
+	repoFile, orgFile := filepath.Join(dir, "surveyor.yaml"), filepath.Join(dir, "org.yaml")
+	if err := os.WriteFile(repoFile, []byte("rules: [{id: local-try, rule: x}]\nplaybook: docs/review.md\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(orgFile, []byte("rules: [{id: org-try, rule: y}]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f := mapFetcher{
+		"o/r:.github/surveyor.yaml": "rules: [{id: landed, rule: z}]",
+		"o/.github:surveyor.yaml":   "rules: [{id: org-landed, rule: w}]",
+		"o/r:docs/review.md":        "playbook text",
+	}
+	s, err := loadRules(context.Background(), f, "o/r", repoFile, orgFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(s.Rules) != 2 || s.Rules[0].ID != "org-try" || s.Rules[1].ID != "local-try" || s.Playbook == nil {
+		t.Errorf("overlaid set = %+v", s)
+	}
+	s, err = loadRules(context.Background(), f, "o/r", "", "")
+	if err != nil || len(s.Rules) != 2 || s.Rules[0].ID != "org-landed" || s.Rules[1].ID != "landed" {
+		t.Errorf("without overlays: %+v, %v", s, err)
+	}
+	if _, err := loadRules(context.Background(), f, "o/r", filepath.Join(dir, "missing.yaml"), ""); err == nil {
+		t.Error("a missing --rules-config file should be an error")
+	}
+}

@@ -313,8 +313,11 @@ There are three kinds of automation to consider.
 
 ### 6.5 Config cannot weaken the gate
 
-- `.github/surveyor.yaml` is always read from the base branch. A PR that
-  edits it is reviewed under the old settings, and the file is code-owned.
+- `.github/surveyor.yaml` is always read from the default branch tip
+  (as built, 2026-12; this said the base branch before). A PR that edits
+  it is reviewed under the current settings, and the file is code-owned.
+  Reading the tip rather than the base also means a PR branched long ago
+  gets today's settings and rules.
 - Opting out (`enabled: false`) only switches surveyor off. The ruleset still
   requires an approval, so an opted-out repo needs a human approval instead.
 - The org file can lock keys that repos cannot override (§7).
@@ -340,7 +343,7 @@ Resolution order, each level overriding the one before:
 
 1. Built-in defaults.
 2. Org file: `<org>/.github/surveyor.yaml` (the org's `.github` repo).
-3. Repo file: `.github/surveyor.yaml`, read from the base branch.
+3. Repo file: `.github/surveyor.yaml`, read from the default branch tip.
 4. Repo docs read in as rules: `AGENTS.md`, `CLAUDE.md`, `.agents/skills/`
    (selected via `rules.include`).
 
@@ -351,6 +354,10 @@ repos.
 
 ```yaml
 # go-steer/.github/surveyor.yaml
+rules:                                  # as built (2026-12); repos can't weaken
+  - id: ctx-first                       # these unless overridable: true
+    severity: should_fix
+    rule: "Pass context.Context as the first argument."
 defaults:
   mode: enforce
   models:
@@ -376,18 +383,18 @@ allow_opt_out: true
 ### Repo file
 
 ```yaml
-# .github/surveyor.yaml (always read from the base branch)
+# .github/surveyor.yaml (always read from the default branch tip)
 enabled: true          # false = opt out: PRs then need a human approval
 mode: enforce          # shadow = comments only; used for per-repo rollout
 paths:
   ignore: ["docs/site/**", "testdata/**"]
   deep: ["pkg/permissions/**"]          # always reviewed in the deep lane
-rules:
-  include: [AGENTS.md, ".agents/skills/**/SKILL.md"]
-  custom:
-    - id: no-default-http-client
-      severity: blocking                # blocking findings prevent approval
-      text: "Library code must not use http.DefaultClient."
+rules:                                  # as built (2026-12): docs/surveyor-app.md, "Rules"
+  - id: no-default-http-client
+    severity: important                 # the most a finding under it can be
+    rule: "Library code must not use http.DefaultClient."
+principles: [docs/DESIGN.md]            # findings must quote the passage
+playbook: docs/review.md                # how to review this repo
 budget:
   max_usd_per_pr: 5
 ```

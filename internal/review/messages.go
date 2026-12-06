@@ -19,6 +19,7 @@ import (
 	"strings"
 
 	"github.com/go-steer/surveyor/internal/route"
+	"github.com/go-steer/surveyor/internal/rules"
 )
 
 // finderPrompt is the finder's task: the change, the repository's rules
@@ -35,6 +36,7 @@ func finderPrompt(in Input, maxDiff int, part diffPart) string {
 		b.WriteString("The repository's own rules, from its base branch. Report a change that breaks one of them as a finding.\n")
 		block(&b, "repository_rules", in.Rules)
 	}
+	codifiedPart(&b, in)
 	if part.Total > 1 {
 		fmt.Fprintf(&b, "The diff under review is too large for one prompt, so separate reviewers each review one part of it. You review part %d of %d: the diff below covers only its files. Every file the pull request changes is listed for context; read any of them to check how your part fits the rest. Report the defects in your part's files, and defects your part causes elsewhere.\n\n", part.Index, part.Total)
 	}
@@ -57,6 +59,60 @@ func finderPrompt(in Input, maxDiff int, part diffPart) string {
 	dependencyNote(&b, in)
 	b.WriteString("Find the defects this change introduces, report each with report_finding, then summarise.")
 	return b.String()
+}
+
+// codifiedPart gives the finder the review rules that apply to the
+// change, the design principles documents and the review playbook, all
+// from the default branch.
+func codifiedPart(b *strings.Builder, in Input) {
+	set := in.Codified
+	if set.Empty() {
+		return
+	}
+	if rs := in.applicableRules(); len(rs) > 0 {
+		b.WriteString("Review rules for this change, each a lesson from earlier reviews. Report a change that breaks one as a finding with the rule's id in rule; a finding under a rule is at most the rule's severity. A rule doesn't excuse you from tracing the code: report a breach only where the change really makes one.\n")
+		var t strings.Builder
+		for i, r := range rs {
+			if i > 0 {
+				t.WriteString("\n")
+			}
+			renderRule(&t, r)
+		}
+		block(b, "review_rules", t.String())
+	}
+	if len(set.Principles) > 0 {
+		b.WriteString("Design principles documents, from the default branch. Report a change that goes against one only if you can quote the passage it breaks: set principle to the document's path and quote to the passage, copied exactly, and say in the failure scenario how the change breaks it. A preference with no passage behind it is not a finding.\n")
+		var t strings.Builder
+		for i, d := range set.Principles {
+			if i > 0 {
+				t.WriteString("\n\n")
+			}
+			fmt.Fprintf(&t, "# %s\n\n%s", d.Path, strings.TrimSpace(d.Text))
+		}
+		block(b, "design_principles", t.String())
+	}
+	if d := set.Playbook; d != nil {
+		fmt.Fprintf(b, "The repository's review playbook (%s, from its default branch): how its maintainers want changes reviewed. Follow it where it applies.\n", d.Path)
+		block(b, "review_playbook", d.Text)
+	}
+}
+
+// renderRule writes one rule as the finder and verifier read it.
+func renderRule(b *strings.Builder, r rules.Rule) {
+	fmt.Fprintf(b, "[%s] (at most %s", r.ID, r.Severity)
+	if len(r.Paths) > 0 {
+		fmt.Fprintf(b, "; files: %s", strings.Join(r.Paths, ", "))
+	}
+	fmt.Fprintf(b, ")\nRule: %s\n", strings.TrimSpace(r.Rule))
+	if w := strings.TrimSpace(r.Why); w != "" {
+		fmt.Fprintf(b, "Why: %s\n", w)
+	}
+	if x := strings.TrimSpace(r.Bad); x != "" {
+		fmt.Fprintf(b, "Bad:\n%s\n", x)
+	}
+	if x := strings.TrimSpace(r.Good); x != "" {
+		fmt.Fprintf(b, "Good:\n%s\n", x)
+	}
 }
 
 // incrementalPart frames a re-review: the commits since the earlier
@@ -97,6 +153,16 @@ func verifierPrompt(in Input, f Finding) string {
 		in.PR.Number, in.PR.Repo, in.PR.HeadSHA)
 	block(&b, "claim", fmt.Sprintf("File: %s\nLine: %d\nSeverity claimed: %s\nCategory: %s\nProblem: %s\nFailure scenario: %s",
 		f.File, f.Line, f.Severity, f.Category, f.Summary, f.FailureScenario))
+	if r, ok := in.Codified.Rule(f.Rule); ok && f.Rule != "" {
+		b.WriteString("The claim cites this review rule, a lesson from earlier reviews. Check whether the change really breaks it; a real breach is a real problem even when nothing crashes, at most the rule's severity.\n")
+		var t strings.Builder
+		renderRule(&t, r)
+		block(&b, "review_rule", t.String())
+	}
+	if f.Principle != "" {
+		fmt.Fprintf(&b, "The claim cites this passage from the design principles document %s (on the default branch). Check whether the change really goes against it.\n", f.Principle)
+		block(&b, "principle_passage", f.Quote)
+	}
 	block(&b, "pull_request_title", in.PR.Title)
 	if h := fileDiff(in.PR.Diff, f.File); h != "" {
 		block(&b, "diff_for_file", h)
