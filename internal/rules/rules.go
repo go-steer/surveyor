@@ -83,18 +83,18 @@ type Rule struct {
 	Severity string `yaml:"severity"`
 	// Paths limit the rule to changes touching matching files, in the
 	// routing config's pattern syntax. Empty means every file.
-	Paths []string `yaml:"paths"`
+	Paths []string `yaml:"paths,omitempty"`
 	// Rule is what to check, Why the reason for it.
 	Rule string `yaml:"rule"`
-	Why  string `yaml:"why"`
+	Why  string `yaml:"why,omitempty"`
 	// Bad and Good are short examples.
-	Bad  string `yaml:"bad"`
-	Good string `yaml:"good"`
+	Bad  string `yaml:"bad,omitempty"`
+	Good string `yaml:"good,omitempty"`
 	// Origin links the review threads the rule was learned from.
-	Origin []string `yaml:"origin"`
+	Origin []string `yaml:"origin,omitempty"`
 	// Overridable, on an organisation rule, lets a repository replace or
 	// disable it.
-	Overridable bool `yaml:"overridable"`
+	Overridable bool `yaml:"overridable,omitempty"`
 
 	// Layer is "org" or "repo", set on loading.
 	Layer string `yaml:"-"`
@@ -105,12 +105,12 @@ type Rule struct {
 type Config struct {
 	Rules []Rule `yaml:"rules"`
 	// DisableRules turns off overridable organisation rules.
-	DisableRules []string `yaml:"disable_rules"`
+	DisableRules []string `yaml:"disable_rules,omitempty"`
 	// Principles are paths of design documents a change should follow.
-	Principles []string `yaml:"principles"`
+	Principles []string `yaml:"principles,omitempty"`
 	// Playbook is the path of a review rulebook: how to review this
 	// repository, read as guidance.
-	Playbook string `yaml:"playbook"`
+	Playbook string `yaml:"playbook,omitempty"`
 }
 
 var idRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,62}$`)
