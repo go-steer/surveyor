@@ -204,3 +204,30 @@ func TestCompareMerge(t *testing.T) {
 		}
 	}
 }
+
+// Readable is false on 404 (missing, or hidden from the token), true on
+// 200, and an error otherwise.
+func TestReadable(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/o/visible":
+			_, _ = w.Write([]byte(`{}`))
+		case "/repos/o/broken":
+			http.Error(w, "boom", http.StatusBadGateway)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	c := &Client{BaseURL: srv.URL}
+	ctx := context.Background()
+	if ok, err := c.Readable(ctx, "o/visible"); !ok || err != nil {
+		t.Errorf("visible: %v, %v", ok, err)
+	}
+	if ok, err := c.Readable(ctx, "o/.github"); ok || err != nil {
+		t.Errorf("hidden: %v, %v", ok, err)
+	}
+	if _, err := c.Readable(ctx, "o/broken"); err == nil {
+		t.Error("a 502 should be an error")
+	}
+}

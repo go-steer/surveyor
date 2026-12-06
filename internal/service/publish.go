@@ -147,21 +147,21 @@ func buildReview(res *review.Result, diff string, m reviewMeta) (body string, co
 	if len(shouldFixBody) > 0 {
 		b.WriteString("### Should fix (not blocking), outside the diff\n\n")
 		for _, f := range shouldFixBody {
-			fmt.Fprintf(&b, "- `%s:%d` %s\n", f.File, f.Line, oneLine(f.Summary))
+			fmt.Fprintf(&b, "- `%s:%d` %s%s\n", f.File, f.Line, oneLine(f.Summary), ruleTag(f))
 		}
 		b.WriteString("\n")
 	}
 	if pre := res.PreExisting(); len(pre) > 0 {
 		b.WriteString("### Pre-existing (not introduced here)\n\n")
 		for _, f := range pre {
-			fmt.Fprintf(&b, "- `%s:%d` %s\n", f.File, f.Line, oneLine(f.Summary))
+			fmt.Fprintf(&b, "- `%s:%d` %s%s\n", f.File, f.Line, oneLine(f.Summary), ruleTag(f))
 		}
 		b.WriteString("\n")
 	}
 	if nits := res.Nits(); len(nits) > 0 {
 		fmt.Fprintf(&b, "<details><summary>Nits (%d)</summary>\n\n", len(nits))
 		for _, f := range nits {
-			fmt.Fprintf(&b, "- `%s:%d` %s\n", f.File, f.Line, oneLine(f.Summary))
+			fmt.Fprintf(&b, "- `%s:%d` %s%s\n", f.File, f.Line, oneLine(f.Summary), ruleTag(f))
 		}
 		b.WriteString("\n</details>\n")
 	}
@@ -208,11 +208,36 @@ func kindNote(m reviewMeta) string {
 // shouldFixText is a should-fix finding's thread: the finding, marked as
 // not blocking.
 func shouldFixText(f review.Finding) string {
-	return fmt.Sprintf("**%s** (%s; should fix, not blocking)\n\n%s", oneLine(f.Summary), f.Verdict, strings.TrimSpace(f.FailureScenario))
+	return fmt.Sprintf("**%s** (%s; should fix, not blocking)\n\n%s%s", oneLine(f.Summary), f.Verdict, strings.TrimSpace(f.FailureScenario), citation(f))
 }
 
 func findingText(f review.Finding) string {
-	return fmt.Sprintf("**%s** (%s)\n\n%s", oneLine(f.Summary), f.Verdict, strings.TrimSpace(f.FailureScenario))
+	return fmt.Sprintf("**%s** (%s)\n\n%s%s", oneLine(f.Summary), f.Verdict, strings.TrimSpace(f.FailureScenario), citation(f))
+}
+
+// ruleTag is a one-line finding's rule, if it cites one.
+func ruleTag(f review.Finding) string {
+	if f.Rule == "" {
+		return ""
+	}
+	return " (rule `" + f.Rule + "`)"
+}
+
+// citation names the review rule or design principle a finding rests on,
+// so a reader can see where the rule came from and argue with the rule
+// rather than the finding.
+func citation(f review.Finding) string {
+	var b strings.Builder
+	if f.Rule != "" {
+		fmt.Fprintf(&b, "\n\nRule: `%s`", f.Rule)
+		if o := f.RuleOrigin; strings.HasPrefix(o, "https://") {
+			fmt.Fprintf(&b, " ([learned here](%s))", o)
+		}
+	}
+	if f.Principle != "" {
+		fmt.Fprintf(&b, "\n\nPrinciple, from `%s`: “%s”", f.Principle, oneLine(f.Quote))
+	}
+	return b.String()
 }
 
 // checkConclusion is the `surveyor` check's conclusion. The check gates on

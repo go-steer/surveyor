@@ -444,7 +444,7 @@ func TestRunTreatsInternalCutAsIncomplete(t *testing.T) {
 	mustWrite(t, root+"/main.go", "package main\n")
 	in := Input{PR: PullRequest{Repo: "o/r", Number: 1}, Workdir: root}
 	sink := &findingSink{}
-	report, err := newReportTool(sink)
+	report, err := newReportTool(sink, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

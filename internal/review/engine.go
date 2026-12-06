@@ -15,6 +15,7 @@
 package review
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -30,6 +31,9 @@ import (
 	"github.com/go-steer/core-agent/v3/pkg/permissions"
 	"github.com/go-steer/core-agent/v3/pkg/pricing"
 	"github.com/go-steer/core-agent/v3/pkg/usage"
+
+	"github.com/go-steer/surveyor/internal/route"
+	"github.com/go-steer/surveyor/internal/rules"
 )
 
 // PullRequest is the change under review.
@@ -56,6 +60,9 @@ type Input struct {
 	// read from the base branch: a PR cannot rewrite the rules it is
 	// reviewed against.
 	Rules string
+	// Codified is the review rules, principles and playbook, from the
+	// default branch (package rules); nil for none.
+	Codified *rules.Set
 	// ReadOnlyRoots are further directories the review may read, such as
 	// a module cache with the change's dependencies.
 	ReadOnlyRoots []string
@@ -77,6 +84,22 @@ type Incremental struct {
 	// Prior is the earlier reviews' findings and the replies to them,
 	// rendered as text: written by people and agents, so untrusted.
 	Prior string
+}
+
+// applicableRules are the review rules for the files the pull request
+// changes.
+func (in Input) applicableRules() []rules.Rule {
+	if in.Codified == nil {
+		return nil
+	}
+	var files []string
+	for _, f := range route.SplitDiff(in.PR.Diff) {
+		files = append(files, f.Path)
+		if f.Old != "" && f.Old != f.Path {
+			files = append(files, f.Old)
+		}
+	}
+	return in.Codified.For(files)
 }
 
 // reviewedDiff is the diff the finders review: the new commits for an
@@ -459,7 +482,7 @@ func run(ctx context.Context, a *agent.Agent, prompt string, tracker *usage.Trac
 }
 
 func runFinder(ctx context.Context, in Input, opt Options, tracker *usage.Tracker, sink *findingSink, model adkmodel.LLM, instruction, prompt string) (AgentRun, error) {
-	report, err := newReportTool(sink)
+	report, err := newReportTool(sink, in.Codified, in.applicableRules())
 	if err != nil {
 		return AgentRun{}, err
 	}
@@ -585,7 +608,10 @@ func verifyOnce(ctx context.Context, in Input, opt Options, tracker *usage.Track
 	f.Verdict, sev, f.Reasoning = box.get()
 	if f.Verdict != "" && f.Verdict != VerdictRefuted {
 		if s := settle(f.Severity, sev); s != f.Severity {
-			f.ClaimedSeverity, f.Severity = f.Severity, s
+			if f.ClaimedSeverity == "" { // keep a rule-capped finder's own claim
+				f.ClaimedSeverity = f.Severity
+			}
+			f.Severity = s
 		}
 	}
 	if f.Verdict == "" {
@@ -595,7 +621,7 @@ func verifyOnce(ctx context.Context, in Input, opt Options, tracker *usage.Track
 		// can't stay important on a rating nobody gave.
 		f.Verdict, f.Reasoning = VerdictPlausible, "The verifier did not reach a verdict."
 		if f.Severity == SeverityImportant {
-			f.ClaimedSeverity, f.Severity = f.Severity, SeverityShouldFix
+			f.ClaimedSeverity, f.Severity = cmp.Or(f.ClaimedSeverity, f.Severity), SeverityShouldFix
 		}
 	}
 	return f, r.HitStepCap, cut, nil

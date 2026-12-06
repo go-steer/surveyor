@@ -29,6 +29,7 @@ import (
 	"github.com/go-steer/surveyor/internal/ghapp"
 	"github.com/go-steer/surveyor/internal/review"
 	"github.com/go-steer/surveyor/internal/route"
+	"github.com/go-steer/surveyor/internal/rules"
 	"github.com/go-steer/surveyor/internal/source"
 )
 
@@ -309,6 +310,9 @@ func (r *Reviewer) attempt(ctx context.Context, log *slog.Logger, j Job) (*revie
 		return nil, p, m, err
 	}
 	in := review.Input{PR: p, Workdir: dir, Rules: rules, Incremental: inc}
+	if in.Codified, err = r.loadRules(ctx, log, src, j.Repo); err != nil {
+		return nil, p, m, err
+	}
 	if r.ModCache != "" {
 		if ok, derr := source.DownloadGoModules(ctx, dir, r.ModCache); derr == nil && ok {
 			in.ReadOnlyRoots = []string{r.ModCache}
@@ -534,12 +538,13 @@ func (r *Reviewer) finalWorth(ctx context.Context, log *slog.Logger, g *gh, numb
 	return true, "", nil
 }
 
-// route picks the pull request's lane, with the routing config from its
-// base commit. A config that doesn't parse is ignored, with a reason in
+// route picks the pull request's lane, with the routing config from the
+// default branch tip: a pull request can't reroute itself, and one
+// branched long ago is routed by today's config. A config that doesn't parse is ignored, with a reason in
 // the decision, rather than blocking the review: the built-in rules still
 // apply.
 func (r *Reviewer) route(ctx context.Context, log *slog.Logger, src *source.Client, p review.PullRequest) (route.Decision, error) {
-	data, err := src.FileAt(ctx, p.Repo, p.BaseSHA, route.ConfigFile)
+	data, err := src.FileAt(ctx, p.Repo, "", route.ConfigFile)
 	if err != nil {
 		return route.Decision{}, fmt.Errorf("reading %s: %w", route.ConfigFile, err)
 	}
@@ -553,6 +558,20 @@ func (r *Reviewer) route(ctx context.Context, log *slog.Logger, src *source.Clie
 		d.Reasons = append(d.Reasons, "ignored "+route.ConfigFile+": "+cerr.Error())
 	}
 	return d, nil
+}
+
+// loadRules reads the review rules, principles and playbook from the
+// default branch (package rules). Problems with the files are logged, not
+// fatal; failing to read them fails the review, which is retried.
+func (r *Reviewer) loadRules(ctx context.Context, log *slog.Logger, src *source.Client, repo string) (*rules.Set, error) {
+	set, err := rules.Load(ctx, src, repo)
+	if err != nil {
+		return nil, fmt.Errorf("loading review rules: %w", err)
+	}
+	for _, w := range set.Warnings {
+		log.Warn("review rules", "repo", repo, "problem", w)
+	}
+	return set, nil
 }
 
 // retryDelays are the waits before each retry. Nil means the default: two

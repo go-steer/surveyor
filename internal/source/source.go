@@ -238,18 +238,37 @@ func (e *HTTPError) Error() string {
 	return fmt.Sprintf("source: GET %s: HTTP %d: %s", e.Path, e.Status, e.Body)
 }
 
-// FileAt returns a file's content at ref (a commit SHA or branch), or nil
-// when the file doesn't exist there.
+// FileAt returns a file's content at ref (a commit SHA or branch; empty
+// for the default branch), or nil when the file doesn't exist there.
 func (c *Client) FileAt(ctx context.Context, repo, ref, name string) ([]byte, error) {
 	if !repoName.MatchString(repo) {
 		return nil, fmt.Errorf("source: %q is not owner/name", repo)
 	}
-	body, err := c.get(ctx, fmt.Sprintf("/repos/%s/contents/%s?ref=%s", repo, name, url.QueryEscape(ref)), "application/vnd.github.raw+json")
+	path := fmt.Sprintf("/repos/%s/contents/%s", repo, name)
+	if ref != "" {
+		path += "?ref=" + url.QueryEscape(ref)
+	}
+	body, err := c.get(ctx, path, "application/vnd.github.raw+json")
 	var he *HTTPError
 	if errors.As(err, &he) && he.Status == http.StatusNotFound {
 		return nil, nil
 	}
 	return body, err
+}
+
+// Readable reports whether the token can read repo: false when GitHub
+// answers 404, which it does both for a repository that doesn't exist and
+// for one the token can't see.
+func (c *Client) Readable(ctx context.Context, repo string) (bool, error) {
+	if !repoName.MatchString(repo) {
+		return false, fmt.Errorf("source: %q is not owner/name", repo)
+	}
+	_, err := c.get(ctx, "/repos/"+repo, "application/vnd.github+json")
+	var he *HTTPError
+	if errors.As(err, &he) && he.Status == http.StatusNotFound {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // Checkout clones repo into dir (which must not exist or be empty) and

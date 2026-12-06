@@ -28,13 +28,13 @@ import (
 
 // routeCmd prints the lane each pull request would be reviewed in, without
 // reviewing: `surveyor route --repo owner/name 1601 1602`. --config tries a
-// .github/surveyor.yaml before it lands; by default each pull request's
-// base commit supplies it, as in serve.
+// .github/surveyor.yaml before it lands; by default the default branch
+// supplies it, as in serve.
 func routeCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("route", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	repo := fs.String("repo", "", "repository, owner/name")
-	cfgFile := fs.String("config", "", "routing config to use instead of each base commit's "+route.ConfigFile)
+	cfgFile := fs.String("config", "", "routing config to use instead of the default branch's "+route.ConfigFile)
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -71,7 +71,7 @@ func routeCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		if fixed != nil {
 			cfg = *fixed
 		} else {
-			data, err := src.FileAt(ctx, *repo, p.BaseSHA, route.ConfigFile)
+			data, err := src.FileAt(ctx, *repo, "", route.ConfigFile)
 			if err != nil {
 				_, _ = fmt.Fprintf(stdout, "#%d\terror: %v\n", n, err)
 				failed++
@@ -79,7 +79,7 @@ func routeCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 			}
 			var cerr error
 			if cfg, cerr = route.ParseConfig(data); cerr != nil {
-				// As serve does: ignore a broken base config, say so, and
+				// As serve does: ignore a broken config, say so, and
 				// route by the built-in rules.
 				cfg = route.Config{}
 				d := route.Route(p.Diff, p.Labels, cfg)
