@@ -417,6 +417,44 @@ rules:
 - **Trying rules before they land:** `surveyor review --rules-config file`
   stands in for the repository's `.github/surveyor.yaml`, and `--org-rules
   file` for the organisation's file.
+- **Harvesting rules** from findings people acted on:
+
+  ```sh
+  go build -o bin/replay ./dev/replay
+  bin/replay harvest collect --repo go-steer/core-agent --since 2026-11-01 --out H
+  bin/replay harvest propose --dirs H [--replay-dirs D1,D2] --out C
+  ```
+
+  - **collect** reads surveyor's threads on merged pull requests: whether
+    the line changed after the comment, and the replies. A thread that was
+    only resolved doesn't count, since resolving is also how a finding is
+    overridden.
+  - **propose** gives that evidence to Opus, which proposes rules. It can
+    also take findings a replay judge labelled real (`--replay-dirs`,
+    directories from `replay select`, `run` and `judge`;
+    [replay.md](./replay.md)).
+  - **Credentials:** both commands need a GitHub token (`GH_TOKEN`,
+    `GITHUB_TOKEN` or `gh auth token`) that can read the repositories and
+    their organisation's `.github`. `propose` also calls Vertex AI with
+    Application Default Credentials, in `--project go-steer-drydock` by
+    default.
+  - **What propose checks:**
+    - each rule cites evidence from two or more pull requests;
+    - an organisation rule cites two or more of one owner's repositories;
+    - its id isn't already used where it would land;
+    - the destination file, with the new rules, still loads.
+
+    If the rules in force can't be read cleanly, `propose` stops.
+  - **Output:** `C/candidates.yaml` groups the rules by destination file,
+    and `C/candidates.md` lists each rule's evidence. Both carry a run id
+    and are private to the user. A run that didn't finish exits non-zero.
+  - **The checks only filter candidates.** A person lands the rules with a
+    pull request to the destination file. That file is code-owned, and its
+    review is where a candidate is judged, including whether it rewords a
+    rule that already exists.
+
+  The first run, on core-agent's 136 threads from November plus two judged
+  replays, proposed 16 rules for $1.18.
 
 ## Severity
 
