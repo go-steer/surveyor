@@ -428,7 +428,8 @@ rules:
   - **collect** reads surveyor's threads on merged pull requests: whether
     the line changed after the comment, and the replies. A thread that was
     only resolved doesn't count, since resolving is also how a finding is
-    overridden.
+    overridden. Like `C` below, `H` must be your own directory, not
+    world- or group-writable.
   - **propose** gives that evidence to Opus, which proposes rules. It can
     also take findings a replay judge labelled real (`--replay-dirs`,
     directories from `replay select`, `run` and `judge`;
@@ -445,9 +446,19 @@ rules:
     - the destination file, with the new rules, still loads.
 
     If the rules in force can't be read cleanly, `propose` stops.
-  - **Output:** `C/candidates.yaml` groups the rules by destination file,
-    and `C/candidates.md` lists each rule's evidence. Both carry a run id
-    and are private to the user. A run that didn't finish exits non-zero.
+  - **Output:** each run writes a new directory, `C/run-<id>/`, which
+    appears whole or not at all and never replaces an earlier run's:
+    - `candidates.yaml` has one YAML document per destination file (add
+      its rules to that file's `rules:` list);
+    - `candidates.md` lists each rule's evidence.
+
+    Both are private to the user, and `C` must be your own directory,
+    not world- or group-writable; that is checked before any model call.
+    A run that stopped after accepting candidates (cut short, failed, or
+    interrupted by one Ctrl-C or SIGTERM) writes
+    `C/run-<id>-incomplete/` and exits non-zero. One that stopped before
+    accepting any writes nothing. A second Ctrl-C or SIGTERM ends the
+    process at once, possibly before the incomplete run is written.
   - **The checks only filter candidates.** A person lands the rules with a
     pull request to the destination file. That file is code-owned, and its
     review is where a candidate is judged, including whether it rewords a
