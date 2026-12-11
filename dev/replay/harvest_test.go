@@ -17,7 +17,9 @@ package main
 import (
 	"context"
 	"fmt"
+	"gopkg.in/yaml.v3"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -291,5 +293,160 @@ func TestLoadInForceUnreadableRepo(t *testing.T) {
 	_, warnings, err := loadInForce(context.Background(), unreadableFetcher{harvestFetcher{}}, []string{"o/hidden", "o/visible"})
 	if err != nil || len(warnings) != 1 || !strings.Contains(warnings[0], "o/hidden does not exist or this token can't read it") {
 		t.Errorf("warnings = %v, %v", warnings, err)
+	}
+}
+
+// With candidates for several destinations, candidates.yaml is one YAML
+// document per destination, each loading as the rules package reads it.
+func TestRenderCandidatesSeveralDestinations(t *testing.T) {
+	byID := map[string]Evidence{
+		"E1": {ID: "E1", Repo: "o/a", PR: 1, URL: "https://x/1"},
+		"E2": {ID: "E2", Repo: "o/a", PR: 2, URL: "https://x/2"},
+		"E3": {ID: "E3", Repo: "o/b", PR: 3, URL: "https://x/3"},
+	}
+	repo, err := checkCandidate(proposeArgs{ID: "repo-rule", Scope: "repo", Repo: "o/a", Rule: "x", Evidence: []string{"E1", "E2"}}, byID, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	org, err := checkCandidate(proposeArgs{ID: "org-rule", Scope: "org", Rule: "y", Evidence: []string{"E1", "E3"}}, byID, nil, []Candidate{repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	y, _ := renderCandidates("RUN", []Candidate{repo, org}, byID, false)
+	// The header comment of each document names its destination; read
+	// it from the text, since yaml.v3 may attach it to any node.
+	got := map[string]string{}
+	docs := strings.Split(string(y), "\n---\n")
+	for _, doc := range docs[1:] { // docs[0] is the run's header
+		var v any
+		if err := yaml.Unmarshal([]byte(doc), &v); err != nil {
+			t.Fatalf("not valid YAML: %v\n%s", err, doc)
+		}
+		header, _, _ := strings.Cut(doc, "\n")
+		layer := "repo"
+		if strings.Contains(header, "(organisation rules)") {
+			layer = "org"
+		}
+		c, err := rules.Parse([]byte(doc), layer)
+		if err != nil || len(c.Rules) != 1 {
+			t.Fatalf("document doesn't load (%v):\n%s", err, doc)
+		}
+		got[c.Rules[0].ID] = layer
+	}
+	if want := map[string]string{"repo-rule": "repo", "org-rule": "org"}; !maps.Equal(got, want) {
+		t.Errorf("rule layers = %v, want %v\n%s", got, want, y)
+	}
+}
+
+// Small inputs a model or a flag can get wrong.
+func TestHarvestEdgeInputs(t *testing.T) {
+	if got := clip("ab“cd", 3); got != "ab…" {
+		t.Errorf("clip split a character: %q", got)
+	}
+	byID := map[string]Evidence{
+		"E1": {ID: "E1", Repo: "o/a", PR: 1, URL: "https://x/1"},
+		"E2": {ID: "E2", Repo: "o/a", PR: 2, URL: "https://x/2"},
+	}
+	c, err := checkCandidate(proposeArgs{ID: "dup", Scope: "repo", Repo: "o/a", Severity: " ", Rule: "x", Evidence: []string{"E1", "E1", "E2"}}, byID, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Evidence) != 2 || len(c.Origin) != 2 {
+		t.Errorf("evidence cited twice should be listed once: %v %v", c.Evidence, c.Origin)
+	}
+	if c.Severity != rules.ShouldFix {
+		t.Errorf("an empty severity should default to should_fix, got %q", c.Severity)
+	}
+	if _, err := checkCandidate(proposeArgs{ID: "one", Scope: "repo", Repo: "o/a", Rule: "x", Evidence: []string{"E1", "E1"}}, byID, nil, nil); err == nil {
+		t.Error("one item cited twice is still one pull request")
+	}
+}
+
+// Each run is its own directory, published whole, never replacing an
+// earlier run's; an incomplete one says so in its name.
+func TestPublishRun(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "c")
+	files := func(id string) map[string][]byte {
+		return map[string][]byte{"candidates.yaml": []byte("# " + id), "candidates.md": []byte(id)}
+	}
+	d1, id1, err := publishRun(out, false, files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d2, id2, err := publishRun(out, true, files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id1 == id2 || d1 == d2 || !strings.HasSuffix(d2, "-incomplete") || strings.HasSuffix(d1, "-incomplete") {
+		t.Errorf("runs %s (%s) and %s (%s)", d1, id1, d2, id2)
+	}
+	for _, d := range []string{d1, d2} {
+		st, err := os.Stat(d)
+		if err != nil || st.Mode().Perm()&0o077 != 0 {
+			t.Errorf("%s: %v, %v", d, st, err)
+		}
+		if b, err := os.ReadFile(filepath.Join(d, "candidates.md")); err != nil || !strings.HasPrefix(filepath.Base(d), "run-"+string(b)) {
+			t.Errorf("%s holds run %q, %v", d, b, err)
+		}
+	}
+	if m, _ := filepath.Glob(filepath.Join(out, ".run-*")); len(m) != 0 {
+		t.Errorf("temporary directories left: %v", m)
+	}
+}
+
+// Output goes only to a directory others can't change.
+func TestPrivateDir(t *testing.T) {
+	shared := filepath.Join(t.TempDir(), "shared")
+	if err := os.Mkdir(shared, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(shared, 0o777); err != nil { // past the umask
+		t.Fatal(err)
+	}
+	if _, _, err := publishRun(shared, false, func(string) map[string][]byte { return nil }); err == nil {
+		t.Error("a world-writable output directory was accepted")
+	}
+	if err := checkPrivate(filepath.Join(t.TempDir(), "new", "dir")); err != nil {
+		t.Errorf("a new private directory: %v", err)
+	}
+	dir := t.TempDir()
+	if err := os.Symlink(filepath.Join(t.TempDir(), "target"), filepath.Join(dir, "f")); err != nil {
+		t.Fatal(err)
+	}
+	root, err := openPrivate(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	if err := createFile(root, "f", []byte("x")); err == nil {
+		t.Error("createFile followed a symlink")
+	}
+
+	// Once open, the output stays where it was checked, even if the
+	// path is moved and replaced by a link elsewhere.
+	parent := t.TempDir()
+	out := filepath.Join(parent, "out")
+	if err := os.Mkdir(out, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	moved := filepath.Join(parent, "moved")
+	elsewhere := t.TempDir()
+	got, _, err := publishRun(out, false, func(string) map[string][]byte {
+		if err := os.Rename(out, moved); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(elsewhere, out); err != nil {
+			t.Fatal(err)
+		}
+		return map[string][]byte{"a": []byte("x")}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(moved, filepath.Base(got), "a")); err != nil {
+		t.Errorf("the run left the checked directory: %v", err)
+	}
+	if ents, _ := os.ReadDir(elsewhere); len(ents) != 0 {
+		t.Errorf("the run wrote through the swapped path: %v", ents)
 	}
 }

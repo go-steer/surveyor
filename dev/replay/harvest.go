@@ -32,7 +32,9 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -42,10 +44,13 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+	"unicode/utf8"
 
 	adkagent "google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/tool"
@@ -108,12 +113,12 @@ func cmdHarvestCollect(ctx context.Context, args []string, stderr io.Writer) err
 	repo := fs.String("repo", "", "repository, owner/name")
 	since := fs.String("since", "", "pull requests merged on or after this date (YYYY-MM-DD)")
 	slug := fs.String("app-slug", "go-steer-surveyor", "the App's login without [bot]")
-	out := fs.String("out", "", "output directory; writes threads.json")
+	out := fs.String("out", "", "output directory, your own and private; writes threads.json")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *repo == "" || *since == "" || *out == "" {
-		return errors.New("--repo, --since and --out are required")
+	if *repo == "" || *since == "" || *out == "" || *slug == "" {
+		return errors.New("--repo, --since, --out and --app-slug are required")
 	}
 	from, err := time.Parse("2006-01-02", *since)
 	if err != nil {
@@ -269,7 +274,7 @@ func (g *ghClient) appThreads(ctx context.Context, repo string, number int, slug
 		rt := out.Data.Repository.PullRequest.ReviewThreads
 		for _, n := range rt.Nodes {
 			cs := n.Comments.Nodes
-			if len(cs) == 0 || (cs[0].Author.Login != slug && cs[0].Author.Login != slug+"[bot]") {
+			if len(cs) == 0 || slug == "" || (cs[0].Author.Login != slug && cs[0].Author.Login != slug+"[bot]") {
 				continue
 			}
 			t := Thread{Repo: repo, PR: number, Path: n.Path, Line: n.Line, URL: cs[0].URL,
@@ -398,9 +403,14 @@ var markerComment = regexp.MustCompile(`<!--.*?-->`)
 
 func stripMarkers(s string) string { return strings.TrimSpace(markerComment.ReplaceAllString(s, "")) }
 func flat(s string) string         { return strings.Join(strings.Fields(s), " ") }
+
+// clip shortens s to at most n bytes, at a character boundary.
 func clip(s string, n int) string {
 	if len(s) <= n {
 		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
 	}
 	return s[:n] + "…"
 }
@@ -556,18 +566,23 @@ func overlaps(a, b Candidate) bool {
 // checkCandidate validates a proposal against the evidence, the rules in
 // force at its destination, and what was already accepted there.
 func checkCandidate(a proposeArgs, byID map[string]Evidence, force *inForce, accepted []Candidate) (Candidate, error) {
-	c := Candidate{Rule: rules.Rule{ID: strings.TrimSpace(a.ID), Severity: a.Severity, Paths: a.Paths,
+	c := Candidate{Rule: rules.Rule{ID: strings.TrimSpace(a.ID), Severity: cmp.Or(strings.TrimSpace(a.Severity), rules.ShouldFix), Paths: a.Paths,
 		Rule: strings.TrimSpace(a.Rule), Why: strings.TrimSpace(a.Why), Bad: strings.TrimSpace(a.Bad), Good: strings.TrimSpace(a.Good)},
 		Scope: a.Scope, Repo: strings.TrimSpace(a.Repo)}
 	if c.Scope != "repo" && c.Scope != "org" {
 		return c, fmt.Errorf("scope must be repo or org, not %q", c.Scope)
 	}
 	prs, repos, owners := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	cited := map[string]bool{}
 	for _, id := range a.Evidence {
 		e, ok := byID[strings.TrimSpace(id)]
 		if !ok {
 			return c, fmt.Errorf("no evidence item %q", id)
 		}
+		if cited[e.ID] {
+			continue // cited twice: count and list it once
+		}
+		cited[e.ID] = true
 		if c.Scope == "repo" && e.Repo != c.Repo {
 			return c, fmt.Errorf("evidence %s is from %s, not %s; a repo rule cites its own repository's evidence", id, e.Repo, c.Repo)
 		}
@@ -636,7 +651,7 @@ func cmdHarvestPropose(ctx context.Context, args []string, stderr io.Writer) err
 	fs.SetOutput(stderr)
 	dirs := fs.String("dirs", "", "comma-separated harvest collect directories")
 	replayDirs := fs.String("replay-dirs", "", "comma-separated judged replay directories")
-	out := fs.String("out", "", "output directory; writes candidates.yaml and candidates.md")
+	out := fs.String("out", "", "output directory, your own and private; each run writes run-<id>/candidates.{yaml,md} under it")
 	model := fs.String("model", "claude-opus-5-5", "model")
 	level := fs.String("level", "high", "thinking level")
 	project := fs.String("project", "go-steer-drydock", "GCP project for Claude on Vertex AI")
@@ -693,6 +708,10 @@ func cmdHarvestPropose(ctx context.Context, args []string, stderr io.Writer) err
 		return errors.New("the rules in force could not be read cleanly (above), so new rules might clash with them; fix that first")
 	}
 
+	// Refuse an unusable --out now, not after the model has been paid for.
+	if err := checkPrivate(*out); err != nil {
+		return err
+	}
 	claude, err := vertex.Open(*project, *region)
 	if err != nil {
 		return err
@@ -730,21 +749,126 @@ func cmdHarvestPropose(ctx context.Context, args []string, stderr io.Writer) err
 	spec := review.AgentSpec{Model: m, Instruction: proposeInstruction, Level: *level, MaxSteps: 60, Tools: []tool.Tool{tl}}
 	in := review.Input{PR: review.PullRequest{Repo: "harvest"}, Workdir: work}
 	opt := review.Options{Pricing: claude.Pricing, Backends: claude.Backends()}
-	run, err := review.RunAgent(ctx, in, opt, tracker, spec, proposePrompt(ev, force.list))
+	run, runErr := review.RunAgent(ctx, in, opt, tracker, spec, proposePrompt(ev, force.list))
+	mu.Lock() // a tool call cut off by cancellation may still be finishing
+	cands = slices.Clone(cands)
+	mu.Unlock()
+	if len(cands) == 0 && (runErr != nil || run.Cut || run.HitStepCap) {
+		// Nothing to save: an unfinished run with no candidates writes
+		// nothing, so an incomplete run directory always holds some.
+		return cmp.Or(runErr, fmt.Errorf("the proposer stopped before finishing (cut %v, step cap %v), with no candidates", run.Cut, run.HitStepCap))
+	}
+	// A run that failed or was interrupted after accepting candidates
+	// still writes them, marked incomplete, so the spend isn't lost.
+	incomplete := runErr != nil || run.Cut || run.HitStepCap
+	_, _ = fmt.Fprintf(stderr, "harvest: %d candidates from %d evidence items, $%.2f\n", len(cands), len(ev), tracker.Totals().CostUSD)
+	dir, id, err := publishRun(*out, incomplete, func(id string) map[string][]byte {
+		y, md := renderCandidates(id, cands, byID, incomplete)
+		return map[string][]byte{"candidates.yaml": y, "candidates.md": md}
+	})
 	if err != nil {
 		return err
 	}
-	incomplete := run.Cut || run.HitStepCap
-	_, _ = fmt.Fprintf(stderr, "harvest: %d candidates from %d evidence items, $%.2f\n", len(cands), len(ev), tracker.Totals().CostUSD)
-	id := time.Now().UTC().Format("20060102T150405Z")
-	y, md := renderCandidates(id, cands, byID, incomplete)
-	if err := writePair(*out, map[string][]byte{"candidates.yaml": y, "candidates.md": md}); err != nil {
-		return err
-	}
-	if incomplete {
+	_, _ = fmt.Fprintf(stderr, "harvest: wrote %s\n", dir)
+	switch {
+	case runErr != nil:
+		return fmt.Errorf("the proposer failed after %d candidates, written as run %s, marked incomplete: %w", len(cands), id, runErr)
+	case incomplete:
 		return fmt.Errorf("the proposer stopped before finishing (cut %v, step cap %v); the candidates written (run %s) may be partial", run.Cut, run.HitStepCap, id)
 	}
 	return nil
+}
+
+// publishRun writes one run's files into a new directory under out, named
+// run-<time>-<random>[-incomplete], and returns its path and the run id.
+// The files are written into a hidden directory that is renamed into place
+// in one step, so a run is either all there or not there, and no run ever
+// replaces another's files.
+func publishRun(out string, incomplete bool, files func(id string) map[string][]byte) (dir, id string, err error) {
+	root, err := openPrivate(out)
+	if err != nil {
+		return "", "", err
+	}
+	defer func() { _ = root.Close() }()
+	suffix := strings.ToLower(rand.Text()[:10])
+	tmp := ".run-" + suffix
+	if err = root.Mkdir(tmp, 0o700); err != nil {
+		return "", "", err
+	}
+	defer func() {
+		if err != nil {
+			_ = root.RemoveAll(tmp)
+		}
+	}()
+	id = time.Now().UTC().Format("20060102T150405Z") + "-" + suffix
+	for name, data := range files(id) {
+		if err = createFile(root, filepath.Join(tmp, name), data); err != nil {
+			return "", "", err
+		}
+	}
+	name := "run-" + id
+	if incomplete {
+		name += "-incomplete"
+	}
+	if err = root.Rename(tmp, name); err != nil {
+		return "", "", err
+	}
+	return filepath.Join(out, name), id, nil
+}
+
+// openPrivate makes dir if needed and opens it, refusing a directory that
+// isn't the user's own or that others can write to: there, another user
+// could swap entries under the files written into it. A private directory
+// (0700, or 0755 in one's own home) is fine. Everything after goes through
+// the returned handle, so replacing dir or a parent of it later doesn't
+// move the output.
+func openPrivate(dir string) (*os.Root, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	st, err := root.Stat(".")
+	if err == nil {
+		sys, ok := st.Sys().(*syscall.Stat_t)
+		switch {
+		case !ok || int(sys.Uid) != os.Getuid():
+			err = fmt.Errorf("%s is not your own directory; write harvest output to a directory only you can change", dir)
+		case st.Mode().Perm()&0o022 != 0:
+			err = fmt.Errorf("%s is writable by other users; write harvest output to a directory only you can change", dir)
+		}
+	}
+	if err != nil {
+		_ = root.Close()
+		return nil, err
+	}
+	return root, nil
+}
+
+// checkPrivate reports whether dir would be accepted for output, so a
+// paid run can fail before it starts.
+func checkPrivate(dir string) error {
+	root, err := openPrivate(dir)
+	if err != nil {
+		return err
+	}
+	return root.Close()
+}
+
+// createFile writes a new file under root, mode 0600, failing rather than
+// reusing or following anything already at name.
+func createFile(root *os.Root, name string, data []byte) error {
+	f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return err
+	}
+	_, werr := f.Write(data)
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	return werr
 }
 
 // writePair writes a run's files into dir, private to the user (they
@@ -753,9 +877,11 @@ func cmdHarvestPropose(ctx context.Context, args []string, stderr io.Writer) err
 // already in the directory is reused or followed, and all are renamed
 // into place only once every one is written.
 func writePair(dir string, files map[string][]byte) error {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	root, err := openPrivate(dir)
+	if err != nil {
 		return err
 	}
+	defer func() { _ = root.Close() }()
 	var names []string
 	for name := range files {
 		names = append(names, name)
@@ -764,25 +890,19 @@ func writePair(dir string, files map[string][]byte) error {
 	tmps := map[string]string{}
 	defer func() {
 		for _, t := range tmps {
-			_ = os.Remove(t) // left only on failure; renamed ones are gone
+			_ = root.Remove(t) // left only on failure; renamed ones are gone
 		}
 	}()
 	for _, name := range names {
-		f, err := os.CreateTemp(dir, "."+name+".*.tmp")
-		if err != nil {
+		tmp := "." + name + "." + strings.ToLower(rand.Text()[:10]) + ".tmp"
+		if err := createFile(root, tmp, files[name]); err != nil {
+			_ = root.Remove(tmp)
 			return err
 		}
-		tmps[name] = f.Name()
-		_, werr := f.Write(files[name])
-		if cerr := f.Close(); werr == nil {
-			werr = cerr
-		}
-		if werr != nil {
-			return werr
-		}
+		tmps[name] = tmp
 	}
 	for _, name := range names {
-		if err := os.Rename(tmps[name], filepath.Join(dir, name)); err != nil {
+		if err := root.Rename(tmps[name], name); err != nil {
 			return err
 		}
 		delete(tmps, name)
@@ -843,10 +963,12 @@ func renderCandidates(id string, cands []Candidate, byID map[string]Evidence, in
 	if incomplete {
 		note = " INCOMPLETE: the proposer stopped early."
 	}
-	fmt.Fprintf(&yb, "# harvest run %s.%s Add each group under rules: in the file it names.\n\n", id, note)
+	// One YAML document per destination file, so the whole file parses
+	// and each document is what its file's rules: list gains.
+	fmt.Fprintf(&yb, "# harvest run %s.%s One document per destination file: add each document's rules to that file's rules: list.\n", id, note)
 	for _, k := range keys {
 		data, _ := yaml.Marshal(rules.Config{Rules: groups[k]})
-		fmt.Fprintf(&yb, "# %s\n%s\n", k, data)
+		fmt.Fprintf(&yb, "---\n# %s\n%s", k, data)
 	}
 	fmt.Fprintf(&mb, "# Rule candidates\n\nHarvest run %s.%s %d candidates. Each would have caught the evidence listed under it.\n", id, note, len(cands))
 	for _, c := range cands {
