@@ -3,7 +3,13 @@
 Setup of the App and the Google Cloud resources is in
 [docs/surveyor-app.md](../docs/surveyor-app.md). With those in place:
 
+Deploy from a clean checkout of the commit being released. The image is
+built from the working tree but tagged with the commit SHA, so any
+uncommitted or untracked file would ship under a SHA that doesn't contain
+it.
+
 ```sh
+test -z "$(git status --porcelain)" || { echo "commit, stash or remove local changes first"; exit 1; }
 P=go-steer-drydock R=us-central1 TAG=$(git rev-parse --short HEAD)
 IMAGE=$R-docker.pkg.dev/$P/surveyor/surveyor:$TAG
 
@@ -30,13 +36,43 @@ render() { sed -e "s|IMAGE|$IMAGE|" -e "s|HOSTNAME|$HOSTNAME|" deploy/surveyor.y
 render | sed '/kubernetes.io\/ingress.allow-http/d' | kubectl apply -f -
 kubectl -n surveyor get managedcertificate surveyor -w   # wait for Active
 
-# Then, and on every later deployment, apply the manifest as is (HTTP off):
+# Then, and on every later deployment, apply the manifest as is (HTTP off),
+# and wait until the new pod is serving:
 render | kubectl apply -f -
+kubectl -n surveyor rollout status deployment/surveyor --timeout=10m
 ```
 
 The certificate takes 15 to 60 minutes to provision. Then
 `https://$HOSTNAME/healthz` answers `ok`, and `https://$HOSTNAME/webhook` is
 the App's webhook URL (docs/surveyor-app.md step 6).
+
+## Releases
+
+Each deployment is a release. Tag the deployed commit `vX.Y.Z` and give its
+image that tag as well as the commit SHA. The manifest keeps the SHA, so
+`kubectl` shows the exact commit that is running.
+
+Once `rollout status` reports success, add the version tag to the image in
+Artifact Registry.
+This works however the image was built. Then, only if that succeeded,
+create the release at the deployed commit:
+
+```sh
+# IMAGE as deployed above. SHA is the full commit it was built from.
+# A version must be unused as a git tag and as an image tag, not only as a
+# release: gh release create reuses an existing tag, wherever it points.
+git ls-remote --tags origin 'v*'
+gcloud artifacts docker tags list ${IMAGE%:*} --format='value(tag)' | grep '^v'
+V=vX.Y.Z     # the next version missing from both lists
+SHA=$(git rev-parse HEAD)
+gcloud artifacts docker tags add $IMAGE ${IMAGE%:*}:$V &&
+  gh release create $V --repo go-steer/surveyor --target $SHA --generate-notes
+```
+
+The `release tags` ruleset limits creating, moving and deleting `v*` tags
+to repository admins, so the maintainer runs the `gh release create` step.
+Agents deploy, tag the image, and hand over that command with `V` and the
+full `SHA` filled in.
 
 Review state is in memory. A redeploy or restart interrupts running reviews:
 their `surveyor` check ends as cancelled, "Interrupted"; re-run it from the
