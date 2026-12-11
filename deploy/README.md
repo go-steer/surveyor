@@ -38,6 +38,22 @@ The certificate takes 15 to 60 minutes to provision. Then
 `https://$HOSTNAME/healthz` answers `ok`, and `https://$HOSTNAME/webhook` is
 the App's webhook URL (docs/surveyor-app.md step 6).
 
+## Releases
+
+Each deployment is a release. Tag the deployed commit `vX.Y.Z` and give its
+image that tag as well as the commit SHA. The manifest keeps the SHA, so
+`kubectl` shows the exact commit that is running:
+
+```sh
+V=v0.2.0
+docker tag $IMAGE ${IMAGE%:*}:$V && docker push ${IMAGE%:*}:$V
+gh release create $V --target "$(git rev-parse HEAD)" --generate-notes
+```
+
+The `release tags` ruleset limits creating, moving and deleting `v*` tags
+to repository admins, so the maintainer creates the tag. Agents deploy the
+image, then hand over the command.
+
 Review state is in memory. A redeploy or restart interrupts running reviews:
 their `surveyor` check ends as cancelled, "Interrupted"; re-run it from the
 pull request's Checks tab to review that commit.
