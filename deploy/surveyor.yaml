@@ -59,6 +59,10 @@ spec:
             - {name: SURVEYOR_QUIET_AFTER, value: 30m}
             - {name: SURVEYOR_FINAL_MIN_LINES, value: "50"}
             - {name: SURVEYOR_MODE, value: enforce}
+            # Where surveyor approves pull requests whose check passed
+            # (docs/surveyor-app.md, "Approvals"). Each needs its ruleset
+            # to require an approval for it to count.
+            - {name: SURVEYOR_APPROVE_REPOS, value: "go-steer/surveyor,go-steer/core-agent"}
             - {name: SURVEYOR_WORKERS, value: "2"}
             - {name: SURVEYOR_MODCACHE, value: /cache/gomod}
             # Empty reviews everyone; a comma-separated list limits reviews to those authors.

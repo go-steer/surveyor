@@ -62,6 +62,7 @@ func serve(ctx context.Context, args []string, stderr io.Writer) int {
 	finalMin := fs.Int("final-min-lines", envInt("SURVEYOR_FINAL_MIN_LINES", service.DefaultFinalMinLines), "lines (outside docs, tests and generated files) that must change after a whole-change review before a quiet pull request gets a final review (0 or less: always)")
 	quiet := fs.Duration("quiet-after", envDuration("SURVEYOR_QUIET_AFTER", 30*time.Minute), "how long a pull request stays unchanged after an incremental review before its final review (negative: none)")
 	mode := fs.String("mode", envOr("SURVEYOR_MODE", service.ModeShadow), "shadow (the check reports, never blocks) or enforce (the check fails while a blocking finding's thread is open)")
+	approve := fs.String("approve-repos", os.Getenv("SURVEYOR_APPROVE_REPOS"), "comma-separated owner/name repositories where surveyor approves a pull request whose check passed (enforce mode only; empty: it never approves)")
 	modCache := fs.String("modcache", envOr("SURVEYOR_MODCACHE", ""), "writable Go module cache for dependency source (empty: none)")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -105,6 +106,18 @@ func serve(ctx context.Context, args []string, stderr io.Writer) int {
 	if *mode != service.ModeShadow && *mode != service.ModeEnforce {
 		return fail(stderr, fmt.Errorf("--mode %q: want %s or %s", *mode, service.ModeShadow, service.ModeEnforce))
 	}
+	approveRepos := map[string]bool{}
+	for _, r := range strings.Split(*approve, ",") {
+		if r = strings.TrimSpace(r); r != "" {
+			if strings.Count(r, "/") != 1 || strings.HasPrefix(r, "/") || strings.HasSuffix(r, "/") {
+				return fail(stderr, fmt.Errorf("--approve-repos: %q is not owner/name", r))
+			}
+			approveRepos[strings.ToLower(r)] = true
+		}
+	}
+	if len(approveRepos) > 0 && *mode != service.ModeEnforce {
+		return fail(stderr, fmt.Errorf("--approve-repos needs --mode enforce: approval follows the enforce-mode check"))
+	}
 	if *mode == service.ModeEnforce && *appSlug == "" {
 		return fail(stderr, fmt.Errorf("--mode enforce needs --app-slug to find surveyor's threads"))
 	}
@@ -119,6 +132,8 @@ func serve(ctx context.Context, args []string, stderr io.Writer) int {
 		AppSlug:  *appSlug,
 		Mode:     *mode,
 		Log:      log,
+
+		ApproveRepos: approveRepos,
 	}
 	if rv.FinalMinLines = *finalMin; *finalMin <= 0 {
 		rv.FinalMinLines = -1 // always; 0 would mean the default
@@ -128,7 +143,7 @@ func serve(ctx context.Context, args []string, stderr io.Writer) int {
 	hs := &http.Server{Addr: *addr, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout: time.Minute, WriteTimeout: time.Minute, IdleTimeout: 2 * time.Minute,
 		BaseContext: func(net.Listener) context.Context { return ctx }}
-	log.Info("surveyor serve listening", "addr", *addr, "app_id", *appID, "mode", *mode, "lanes", *lanesSpec, "verify_model", *verifyModel, "authors", *authors,
+	log.Info("surveyor serve listening", "addr", *addr, "app_id", *appID, "mode", *mode, "approve_repos", *approve, "lanes", *lanesSpec, "verify_model", *verifyModel, "authors", *authors,
 		"app_slug", *appSlug, "settle", settle.String(), "quiet_after", quiet.String())
 	served := make(chan error, 1)
 	go func() { served <- hs.ListenAndServe() }()

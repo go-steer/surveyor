@@ -234,8 +234,36 @@ shadow mode, with `"mode": "enforce"`.
   never cleared this way.
 - **A review that has started posting finishes,** even if a newer push
   cancels the job: a cancelled check always means no review was posted.
-- **No approvals yet.** Reviews stay `COMMENT`. surveyor approving, and
-  the ruleset counting it, is the later step in `docs/DESIGN.md` §9.
+- **Approvals, in the repositories listed in `SURVEYOR_APPROVE_REPOS`.**
+  Approval follows the check:
+  - **When it's given:** the head's check passes (a complete review, and
+    no open blocking thread), so surveyor posts an `APPROVE` review for
+    that commit.
+  - **When it's withdrawn:** surveyor dismisses its approval when:
+    - the check fails again (a thread reopened, a final review's new
+      blocking findings);
+    - a review is incomplete or fails;
+    - a new review of the head starts and puts the check back in progress;
+    - the pull request turns draft.
+
+    An approval only ever stands on the current head; one left on an
+    earlier push is dismissed.
+  - **Each push needs its own approval,** given when that push's review
+    passes.
+  - **Never approved** (comment only), following `docs/DESIGN.md` §6.1:
+    - drafts;
+    - pull requests from forks;
+    - authors who aren't an owner, member or collaborator (first-time and
+      outside contributors);
+    - bots, dependabot included;
+    - any pull request touching a path its base branch's CODEOWNERS gives
+      a code owner. An unreadable CODEOWNERS counts as owning everything.
+  - **The verdict is computed:** approval follows the check, which counts
+    threads, so nothing a model writes can produce one.
+  - **It only counts if the ruleset asks for it:** the repository's
+    ruleset must require an approval, and GitHub must count the App's
+    (`docs/DESIGN.md` §10.2). Elsewhere, and in shadow mode, reviews stay
+    `COMMENT`.
 - Threads posted in shadow mode carry no marker and don't fail the check.
 
 ## Shadow-mode behaviour
@@ -271,8 +299,9 @@ shadow mode, with `"mode": "enforce"`.
 - **Every review is posted,** clean ones included ("No findings. Outcome if
   enforced: would approve."), so a PR shows that surveyor looked and lists it
   among the reviewers.
-- **The review is a comment-only PR review** (`COMMENT`, never `APPROVE` or
-  `REQUEST_CHANGES`):
+- **The review is a comment-only PR review** (`COMMENT`, never
+  `REQUEST_CHANGES`; approval is a separate `APPROVE` review that follows
+  the check, described under "Approvals"):
   - blocking findings inline;
   - pre-existing findings and nits summarised in the review body;
   - the computed outcome stated, but not acted on.

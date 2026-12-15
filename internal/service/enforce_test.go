@@ -70,6 +70,14 @@ type enforceServer struct {
 	// failPatches fails that many check updates and creations first.
 	failPatches int
 	created     []string // POSTed check runs
+	// For approvals: the pull request's JSON (default: just its head),
+	// surveyor's reviews (GET 404s when empty), the changed files and
+	// CODEOWNERS (404 when empty), and the dismissals made.
+	pr, reviewList, files, codeowners string
+	dismissed                         []string
+	// filesGets counts reads of the changed files; codeownersStatus,
+	// when set, fails CODEOWNERS reads with that status.
+	filesGets, codeownersStatus int
 }
 
 func newEnforceServer(t *testing.T) *enforceServer {
@@ -82,7 +90,23 @@ func newEnforceServer(t *testing.T) *enforceServer {
 		case r.URL.Path == "/app/installations/42/access_tokens":
 			_, _ = fmt.Fprintf(w, `{"token":"t","expires_at":%q}`, time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7":
+			if es.pr != "" {
+				_, _ = io.WriteString(w, es.pr)
+				return
+			}
 			_, _ = fmt.Fprintf(w, `{"head":{"sha":%q}}`, headNew)
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7/reviews" && es.reviewList != "":
+			_, _ = io.WriteString(w, es.reviewList)
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7/files" && es.files != "":
+			es.filesGets++
+			_, _ = io.WriteString(w, es.files)
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/repos/o/r/contents/") && es.codeownersStatus != 0:
+			w.WriteHeader(es.codeownersStatus)
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/contents/.github/CODEOWNERS" && es.codeowners != "":
+			_, _ = io.WriteString(w, es.codeowners)
+		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/dismissals"):
+			es.dismissed = append(es.dismissed, r.URL.Path)
+			_, _ = io.WriteString(w, `{}`)
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/repos/o/r/commits/"):
 			head := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/repos/o/r/commits/"), "/check-runs")
 			runs := es.runs[head]

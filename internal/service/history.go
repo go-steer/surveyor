@@ -87,7 +87,7 @@ func (g *gh) appReviews(ctx context.Context, repo string, number int, slug strin
 			return nil, err
 		}
 		for _, r := range batch {
-			if isApp(r.User.Login, slug) {
+			if isApp(r.User.Login, slug) && !strings.Contains(r.Body, approvalMarker) {
 				kind, _ := parseMarker(r.Body)
 				out = append(out, priorReview{CommitID: r.CommitID, Kind: kind, Body: r.Body, SubmittedAt: r.SubmittedAt})
 			}
