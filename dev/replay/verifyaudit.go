@@ -49,12 +49,12 @@ type AuditItem struct {
 	Finding  review.Finding `json:"finding"`
 	// Deserved is the judge's severity (blocking, non-blocking, nit or
 	// none), for a severity audit; Severity is the verifier's.
-	Deserved string         `json:"deserved,omitempty"`
-	Verdict  string         `json:"verdict"`
-	Severity string         `json:"severity,omitempty"`
-	Reason   string         `json:"reason"`
-	CostUSD  float64        `json:"cost_usd"`
-	Error    string         `json:"error,omitempty"`
+	Deserved string  `json:"deserved,omitempty"`
+	Verdict  string  `json:"verdict"`
+	Severity string  `json:"severity,omitempty"`
+	Reason   string  `json:"reason"`
+	CostUSD  float64 `json:"cost_usd"`
+	Error    string  `json:"error,omitempty"`
 	// Model and Level are the verifier settings that produced Verdict.
 	Model string `json:"model"`
 	Level string `json:"level"`
