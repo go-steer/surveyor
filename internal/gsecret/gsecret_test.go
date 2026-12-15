@@ -65,10 +65,10 @@ func (f *fakeSM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if f.status != 0 {
 		w.WriteHeader(f.status)
-		fmt.Fprint(w, `{"error":{"code":403,"message":"Permission 'secretmanager.versions.access' denied","status":"PERMISSION_DENIED"}}`)
+		_, _ = fmt.Fprint(w, `{"error":{"code":403,"message":"Permission 'secretmanager.versions.access' denied","status":"PERMISSION_DENIED"}}`)
 		return
 	}
-	fmt.Fprintf(w, `{"name":"x","payload":{"data":%q,"dataCrc32c":%q}}`, base64.StdEncoding.EncodeToString(f.payload), f.crc)
+	_, _ = fmt.Fprintf(w, `{"name":"x","payload":{"data":%q,"dataCrc32c":%q}}`, base64.StdEncoding.EncodeToString(f.payload), f.crc)
 }
 
 func newClient(t *testing.T, f *fakeSM) *Client {

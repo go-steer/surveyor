@@ -297,7 +297,7 @@ func (s *source) writeCache(e cacheEntry) error {
 		return err
 	}
 	tmp := f.Name()
-	defer os.Remove(tmp) // no-op after a successful rename
+	defer func() { _ = os.Remove(tmp) }() // no-op after a successful rename
 	if err := f.Chmod(0o600); err != nil {
 		_ = f.Close()
 		return err

@@ -45,14 +45,14 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.Method == http.MethodGet && r.URL.Path == "/orgs/go-steer/installation":
 		f.installLookups.Add(1)
-		fmt.Fprint(w, `{"id": 42}`)
+		_, _ = fmt.Fprint(w, `{"id": 42}`)
 	case r.Method == http.MethodPost && r.URL.Path == "/app/installations/42/access_tokens":
 		n := f.mints.Add(1)
 		w.WriteHeader(http.StatusCreated)
-		fmt.Fprintf(w, `{"token":"ghs_%d","expires_at":%q}`, n, testNow.Add(f.expiresIn).Format(time.RFC3339))
+		_, _ = fmt.Fprintf(w, `{"token":"ghs_%d","expires_at":%q}`, n, testNow.Add(f.expiresIn).Format(time.RFC3339))
 	default:
 		w.WriteHeader(http.StatusNotFound)
-		fmt.Fprint(w, `{"message":"Not Found"}`)
+		_, _ = fmt.Fprint(w, `{"message":"Not Found"}`)
 	}
 }
 
