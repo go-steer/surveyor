@@ -15,9 +15,15 @@
 package review
 
 import (
+	"context"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	adkmodel "google.golang.org/adk/v2/model"
+	"google.golang.org/genai"
+
+	"github.com/go-steer/core-agent/v3/pkg/usage"
 	"github.com/go-steer/surveyor/internal/rules"
 )
 
@@ -108,6 +114,44 @@ func TestCite(t *testing.T) {
 	}
 }
 
+func TestRaiseToFloor(t *testing.T) {
+	rs := []rules.Rule{
+		{ID: "data-loss", Severity: rules.Important, Floor: rules.Important},
+		{ID: "ctx-first", Severity: rules.Important},
+	}
+	cases := []struct {
+		name string
+		in   Finding
+		want Severity
+	}{
+		{"confirmed under a floor", Finding{Rule: "data-loss", Verdict: VerdictConfirmed, Severity: SeverityShouldFix}, SeverityImportant},
+		{"nit under a floor", Finding{Rule: "data-loss", Verdict: VerdictConfirmed, Severity: SeverityNit}, SeverityImportant},
+		{"plausible keeps its severity", Finding{Rule: "data-loss", Verdict: VerdictPlausible, Severity: SeverityShouldFix}, SeverityShouldFix},
+		{"pre-existing stays pre-existing", Finding{Rule: "data-loss", Verdict: VerdictConfirmed, Severity: SeverityPreExisting}, SeverityPreExisting},
+		{"rule without a floor", Finding{Rule: "ctx-first", Verdict: VerdictConfirmed, Severity: SeverityNit}, SeverityNit},
+		{"no rule", Finding{Verdict: VerdictConfirmed, Severity: SeverityNit}, SeverityNit},
+		{"lowered, then raised back", Finding{Rule: "data-loss", Verdict: VerdictConfirmed, Severity: SeverityShouldFix, ClaimedSeverity: SeverityImportant}, SeverityImportant},
+	}
+	for _, c := range cases {
+		got := raiseToFloor(c.in, rs)
+		if got.Severity != c.want {
+			t.Errorf("%s: severity %s, want %s", c.name, got.Severity, c.want)
+		}
+		raised := got.Severity != c.in.Severity
+		if raised != strings.Contains(got.Reasoning, "floor") {
+			t.Errorf("%s: reasoning %q should mention the floor exactly when raised", c.name, got.Reasoning)
+		}
+		if raised && got.ClaimedSeverity != "" {
+			t.Errorf("%s: claimed severity %q left after a raise to %s", c.name, got.ClaimedSeverity, got.Severity)
+		}
+	}
+	var b strings.Builder
+	renderRule(&b, rs[0])
+	if !strings.Contains(b.String(), "raises a confirmed finding to at least important itself") {
+		t.Errorf("the finder should see the floor: %s", b.String())
+	}
+}
+
 func TestVerifierPromptCitations(t *testing.T) {
 	in := Input{PR: PullRequest{Repo: "o/r", Number: 1, Diff: goDiff}, Codified: testSet(t)}
 	p := verifierPrompt(in, Finding{File: "pkg/a.go", Line: 2, Rule: "ctx-first", Principle: "docs/DESIGN.md", Quote: "Tools never write outside the workspace root."})
@@ -118,5 +162,66 @@ func TestVerifierPromptCitations(t *testing.T) {
 	}
 	if p := verifierPrompt(in, Finding{File: "pkg/a.go", Line: 2}); strings.Contains(p, "review_rule") || strings.Contains(p, "principle_passage") {
 		t.Error("an uncited finding needs no rule block")
+	}
+}
+
+// A review raises a confirmed finding to its rule's floor; Verify, which
+// measures the verifier alone, reports the verifier's own severity.
+func TestVerifyAllAppliesFloor(t *testing.T) {
+	root := t.TempDir()
+	mustWrite(t, root+"/main.go", "package main\n")
+	var runs atomic.Int32
+	verifier := &scriptLLM{step: func(req *adkmodel.LLMRequest) *genai.Content {
+		if hasToolResponse(req) {
+			return nil
+		}
+		runs.Add(1)
+		return calls(&genai.FunctionCall{ID: "v", Name: "submit_verdict", Args: map[string]any{"verdict": "confirmed", "severity": "should_fix", "reasoning": "only with a bad flag"}})
+	}}
+	in := Input{
+		PR:       PullRequest{Repo: "o/r", Number: 1, HeadSHA: "h", Diff: "diff --git a/main.go b/main.go\n--- a/main.go\n+++ b/main.go\n@@ -1 +1,2 @@\n x\n+y\n"},
+		Workdir:  root,
+		Codified: &rules.Set{Rules: []rules.Rule{{ID: "data-loss", Severity: rules.Important, Floor: rules.Important, Rule: "Never delete what the caller names."}}},
+	}
+	f := Finding{File: "main.go", Line: 1, Severity: SeverityShouldFix, Rule: "data-loss", Summary: "s", FailureScenario: "x"}
+	opt := withDefaults(Options{Verifier: verifier})
+	verified, _, _, _, err := verifyAll(context.Background(), in, opt, usage.NewTracker(), []Finding{f})
+	if err != nil || len(verified) != 1 || verified[0].Severity != SeverityImportant {
+		t.Fatalf("verifyAll = %+v, %v; want the finding raised to important", verified, err)
+	}
+	if n := runs.Load(); n != 2 {
+		t.Errorf("verifier ran %d times; a finding the floor makes important gets a second check", n)
+	}
+	runs.Store(0)
+	got, err := Verify(context.Background(), in, Options{Verifier: verifier}, usage.NewTracker(), f)
+	if err != nil || got.Severity != SeverityShouldFix {
+		t.Errorf("Verify = %s, %v; want the verifier's should_fix", got.Severity, err)
+	}
+}
+
+// A second check that refutes a floored finding leaves it plausible, and
+// the floor, which needs a confirmed finding, no longer raises it.
+func TestFloorYieldsToSecondRefutation(t *testing.T) {
+	root := t.TempDir()
+	mustWrite(t, root+"/main.go", "package main\n")
+	var runs atomic.Int32
+	verifier := &scriptLLM{step: func(req *adkmodel.LLMRequest) *genai.Content {
+		if hasToolResponse(req) {
+			return nil
+		}
+		if runs.Add(1) == 1 {
+			return calls(&genai.FunctionCall{ID: "v", Name: "submit_verdict", Args: map[string]any{"verdict": "confirmed", "severity": "should_fix", "reasoning": "real"}})
+		}
+		return calls(&genai.FunctionCall{ID: "v", Name: "submit_verdict", Args: map[string]any{"verdict": "refuted", "reasoning": "the path is checked upstream"}})
+	}}
+	in := Input{
+		PR:       PullRequest{Repo: "o/r", Number: 1, HeadSHA: "h", Diff: "diff --git a/main.go b/main.go\n--- a/main.go\n+++ b/main.go\n@@ -1 +1,2 @@\n x\n+y\n"},
+		Workdir:  root,
+		Codified: &rules.Set{Rules: []rules.Rule{{ID: "data-loss", Severity: rules.Important, Floor: rules.Important, Rule: "Never delete what the caller names."}}},
+	}
+	f := Finding{File: "main.go", Line: 1, Severity: SeverityShouldFix, Rule: "data-loss", Summary: "s", FailureScenario: "x"}
+	verified, _, _, _, err := verifyAll(context.Background(), in, withDefaults(Options{Verifier: verifier, VerifyConcurrency: 1}), usage.NewTracker(), []Finding{f})
+	if err != nil || len(verified) != 1 || verified[0].Severity != SeverityShouldFix || verified[0].Verdict != VerdictPlausible {
+		t.Fatalf("verifyAll = %+v, %v; want a plausible should_fix", verified, err)
 	}
 }

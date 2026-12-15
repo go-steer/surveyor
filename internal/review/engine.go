@@ -513,13 +513,14 @@ func verifyAll(ctx context.Context, in Input, opt Options, tracker *usage.Tracke
 	errs := make([]error, len(findings))
 	sem := make(chan struct{}, opt.VerifyConcurrency)
 	var wg sync.WaitGroup
+	rs := in.applicableRules()
 	for i, f := range findings {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			out[i], hit[i], short[i], errs[i] = verifyOne(ctx, in, opt, tracker, f)
+			out[i], hit[i], short[i], errs[i] = verifyOne(ctx, in, opt, tracker, f, rs)
 		}()
 	}
 	wg.Wait()
@@ -527,6 +528,9 @@ func verifyAll(ctx context.Context, in Input, opt Options, tracker *usage.Tracke
 		return nil, nil, 0, 0, err
 	}
 	for i, f := range out {
+		// Again after the second check: a floor outranks the verifiers'
+		// disagreement on severity, though not a refutation.
+		f = raiseToFloor(f, rs)
 		if hit[i] {
 			capped++
 		}
@@ -543,14 +547,16 @@ func verifyAll(ctx context.Context, in Input, opt Options, tracker *usage.Tracke
 }
 
 // Verify runs one verifier over a finding, as a review does after its
-// finder, and returns the finding with its verdict. Measurement tools use it
+// finder, and returns the finding with its verdict. The severity is the
+// verifiers' own: a rule's floor, which a review applies afterwards, is
+// left out. Measurement tools use it
 // to test the verifier on findings whose truth is already known.
 func Verify(ctx context.Context, in Input, opt Options, tracker *usage.Tracker, f Finding) (Finding, error) {
 	if opt.Verifier == nil {
 		return f, errors.New("review: Verifier model is required")
 	}
 	opt = withDefaults(opt)
-	f, _, _, err := verifyOne(ctx, in, opt, tracker, f)
+	f, _, _, err := verifyOne(ctx, in, opt, tracker, f, nil)
 	return f, err
 }
 
@@ -561,9 +567,12 @@ func Verify(ctx context.Context, in Input, opt Options, tracker *usage.Tracker, 
 // from run to run (replaying 147 judged findings, only 2 of 19 called
 // important in either of two runs were important in both), and an
 // important finding is the one that holds a merge.
-func verifyOne(ctx context.Context, in Input, opt Options, tracker *usage.Tracker, f Finding) (_ Finding, capped, cut bool, _ error) {
+func verifyOne(ctx context.Context, in Input, opt Options, tracker *usage.Tracker, f Finding, rs []rules.Rule) (_ Finding, capped, cut bool, _ error) {
 	claimed := f.Severity
 	first, capped, cut, err := verifyOnce(ctx, in, opt, tracker, f)
+	// A rule's floor applies before deciding on a second check, so a
+	// finding the floor makes important is checked twice like any other.
+	first = raiseToFloor(first, rs)
 	if err != nil || first.Severity != SeverityImportant || first.Verdict == VerdictRefuted {
 		return first, capped, cut, err
 	}

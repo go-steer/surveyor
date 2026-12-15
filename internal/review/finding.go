@@ -172,6 +172,34 @@ func cite(f *Finding, in reportArgs, set *rules.Set, applicable []rules.Rule) er
 	return nil
 }
 
+// raiseToFloor raises a confirmed finding to the floor of the rule it
+// cites. A floor is the rule's owners deciding that the class always
+// matters this much (data loss, say), so it holds even where the
+// verifiers rated the finding lower or disagreed. Plausible findings and
+// pre-existing ones keep their severity: the floor is for defects the
+// change brings in and a verifier confirmed.
+func raiseToFloor(f Finding, rs []rules.Rule) Finding {
+	if f.Rule == "" || f.Verdict != VerdictConfirmed || f.Severity == SeverityPreExisting {
+		return f
+	}
+	for _, r := range rs {
+		if r.ID != f.Rule || r.Floor == "" {
+			continue
+		}
+		if floor := Severity(r.Floor); introducedRank(f.Severity) < introducedRank(floor) {
+			f.Reasoning += fmt.Sprintf("\n\nRaised from %s to %s: rule %s sets that as its floor.", f.Severity, floor, r.ID)
+			f.Severity = floor
+			if introducedRank(f.ClaimedSeverity) <= introducedRank(f.Severity) {
+				// ClaimedSeverity records a lowering; after the raise
+				// there is none left to record.
+				f.ClaimedSeverity = ""
+			}
+		}
+		break
+	}
+	return f
+}
+
 // introducedRank orders the severities of defects a change introduces:
 // nit, should_fix, important.
 func introducedRank(s Severity) int {

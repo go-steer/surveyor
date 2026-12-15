@@ -119,3 +119,23 @@ func TestDedupeRefusesCrossGroupAndLessSevereMarks(t *testing.T) {
 		t.Errorf("kept %v, want %v (tool results %v)", kept, want, results)
 	}
 }
+
+// A report citing a rule isn't dropped for one that doesn't cite it.
+func TestDedupeKeepsRuleCitation(t *testing.T) {
+	root := t.TempDir()
+	mustWrite(t, root+"/main.go", "package main\n")
+	fs := []Finding{
+		{File: "a.go", Line: 1, Severity: SeverityShouldFix, Summary: "D1"},
+		{File: "a.go", Line: 1, Severity: SeverityShouldFix, Summary: "D2", Rule: "data-loss"},
+	}
+	m := &scriptLLM{step: func(req *adkmodel.LLMRequest) *genai.Content {
+		if hasToolResponse(req) {
+			return nil
+		}
+		return calls(&genai.FunctionCall{ID: "d", Name: "mark_duplicate", Args: map[string]any{"id": "D2", "of": "D1"}})
+	}}
+	got := dedupe(context.Background(), Input{Workdir: root}, Options{Verifier: m}, usage.NewTracker(), fs)
+	if len(got) != 2 {
+		t.Errorf("kept %d findings, want both: the rule-citing one can't be dropped for an uncited one", len(got))
+	}
+}

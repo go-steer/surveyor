@@ -116,6 +116,16 @@ func dedupe(ctx context.Context, in Input, opt Options, tracker *usage.Tracker, 
 			// both are verified instead.
 			return duplicateResult{}, fmt.Errorf("%s is more severe than %s; it is kept, mark nothing for it", a.ID, a.Of)
 		}
+		if fs[i].Rule != "" && fs[i].Rule != fs[j].Rule {
+			// Its rule can set a floor or cap and is named in the
+			// comment, so dropping it for a report citing another rule,
+			// or none, loses that.
+			other := "doesn't"
+			if fs[j].Rule != "" {
+				other = "cites " + fs[j].Rule
+			}
+			return duplicateResult{}, fmt.Errorf("%s cites rule %s and %s %s; it is kept, mark nothing for it", a.ID, fs[i].Rule, a.Of, other)
+		}
 		mu.Lock()
 		drop[i] = true
 		mu.Unlock()
