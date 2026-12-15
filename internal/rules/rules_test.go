@@ -60,6 +60,9 @@ routing:
 	if c.Rules[0].Severity != ShouldFix || c.Rules[1].Severity != Important {
 		t.Errorf("severities = %q, %q; want the should_fix default, then important", c.Rules[0].Severity, c.Rules[1].Severity)
 	}
+	if f := mustParse(t, "rules: [{id: aa, rule: x, severity: important, floor: important}]", "org"); f.Rules[0].Floor != Important {
+		t.Errorf("floor = %q", f.Rules[0].Floor)
+	}
 	if c.Rules[0].Layer != "repo" {
 		t.Errorf("layer = %q", c.Rules[0].Layer)
 	}
@@ -72,6 +75,9 @@ routing:
 		"duplicate id":        "rules: [{id: aa, rule: x}, {id: aa, rule: y}]",
 		"empty rule":          "rules: [{id: aa}]",
 		"bad severity":        "rules: [{id: aa, rule: x, severity: blocker}]",
+		"bad floor":           "rules: [{id: aa, rule: x, floor: blocker}]",
+		"floor above cap":     "rules: [{id: aa, rule: x, severity: should_fix, floor: important}]",
+		"floor above default": "rules: [{id: aa, rule: x, floor: important}]",
 		"bad path":            "rules: [{id: aa, rule: x, paths: ['']}]",
 		"overridable in repo": "rules: [{id: aa, rule: x, overridable: true}]",
 		"escaping principle":  "principles: [../secrets.md]",

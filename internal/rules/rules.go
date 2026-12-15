@@ -81,6 +81,10 @@ type Rule struct {
 	// Severity is the most a finding under this rule can be: important,
 	// should_fix (the default) or nit.
 	Severity string `yaml:"severity"`
+	// Floor is the least a confirmed finding under this rule can be, for
+	// classes of defect that must always block or always be raised (data
+	// loss, say). Empty means no floor; it can't be above Severity.
+	Floor string `yaml:"floor,omitempty"`
 	// Paths limit the rule to changes touching matching files, in the
 	// routing config's pattern syntax. Empty means every file.
 	Paths []string `yaml:"paths,omitempty"`
@@ -111,6 +115,19 @@ type Config struct {
 	// Playbook is the path of a review rulebook: how to review this
 	// repository, read as guidance.
 	Playbook string `yaml:"playbook,omitempty"`
+}
+
+// rank orders a rule's severities, nit lowest.
+func rank(s string) int {
+	switch s {
+	case Important:
+		return 3
+	case ShouldFix:
+		return 2
+	case Nit:
+		return 1
+	}
+	return 0
 }
 
 var idRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,62}$`)
@@ -154,6 +171,15 @@ func Parse(data []byte, layer string) (Config, error) {
 		case Important, ShouldFix, Nit:
 		default:
 			return c, fmt.Errorf("rule %q: severity %q: want important, should_fix or nit", r.ID, r.Severity)
+		}
+		switch r.Floor {
+		case "":
+		case Important, ShouldFix, Nit:
+			if rank(r.Floor) > rank(r.Severity) {
+				return c, fmt.Errorf("rule %q: floor %s is above severity %s", r.ID, r.Floor, r.Severity)
+			}
+		default:
+			return c, fmt.Errorf("rule %q: floor %q: want important, should_fix or nit", r.ID, r.Floor)
 		}
 		if layer == "repo" && r.Overridable {
 			return c, fmt.Errorf("rule %q: overridable applies only to organisation rules", r.ID)

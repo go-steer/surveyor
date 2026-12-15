@@ -70,7 +70,7 @@ func codifiedPart(b *strings.Builder, in Input) {
 		return
 	}
 	if rs := in.applicableRules(); len(rs) > 0 {
-		b.WriteString("Review rules for this change, each a lesson from earlier reviews. Report a change that breaks one as a finding with the rule's id in rule; a finding under a rule is at most the rule's severity. A rule doesn't excuse you from tracing the code: report a breach only where the change really makes one.\n")
+		b.WriteString("Review rules for this change, each a lesson from earlier reviews. Report a change that breaks one as a finding with the rule's id in rule; a finding under a rule is at most the rule's severity, and surveyor raises a confirmed one to the rule's floor where it names one. A rule doesn't excuse you from tracing the code: report a breach only where the change really makes one.\n")
 		var t strings.Builder
 		for i, r := range rs {
 			if i > 0 {
@@ -100,6 +100,9 @@ func codifiedPart(b *strings.Builder, in Input) {
 // renderRule writes one rule as the finder and verifier read it.
 func renderRule(b *strings.Builder, r rules.Rule) {
 	fmt.Fprintf(b, "[%s] (at most %s", r.ID, r.Severity)
+	if r.Floor != "" {
+		fmt.Fprintf(b, "; surveyor raises a confirmed finding to at least %s itself, so rate it on its own merits", r.Floor)
+	}
 	if len(r.Paths) > 0 {
 		fmt.Fprintf(b, "; files: %s", strings.Join(r.Paths, ", "))
 	}

@@ -377,6 +377,8 @@ rules:
   - id: ctx-first                  # kebab-case, unique; findings cite it
     severity: should_fix           # the most a finding under it can be:
                                    # important, should_fix (default) or nit
+    floor: should_fix              # optional: the least a confirmed finding
+                                   # under it can be (not above severity)
     paths: ["*.go"]                # only changes touching these; routing's
                                    # pattern syntax; empty = every change
     rule: Pass context.Context as the first argument.
@@ -401,6 +403,13 @@ rules:
   verifier checks the breach against the rule's text. The comment names
   the rule and links its first `origin`. An id that isn't one of the
   change's rules is sent back to the finder to fix.
+- **A floor makes a class of defect always count.** `floor: important`
+  on a rule (with `severity: important`) raises every confirmed finding
+  under it to important, so it blocks in enforce mode even when the
+  verifiers rated it lower or disagreed. Use it for defects that must
+  never merge, like deleting a path the caller passed in. Findings the
+  verifier only rated plausible, and pre-existing ones, keep their
+  severity. Builds before the floor ignore the field.
 - **Design principles.** `principles: [docs/DESIGN.md, ...]` (up to 8
   documents, 64 KiB each) gives the finder design documents to hold the
   change to. A finding that a change goes against one must quote the
