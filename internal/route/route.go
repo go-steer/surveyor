@@ -373,11 +373,12 @@ type PassSpec struct {
 //   - light: one Sonnet pass with the completeness check;
 //   - default: Sonnet lenses plus one Gemini Hydrogen pass, since a
 //     second model family finds defects a second Sonnet pass doesn't;
-//   - deep: one Opus and one Gemini Neon pass, the strongest pair
-//     measured.
+//   - deep: one Opus and one Gemini Hydrogen pass. Neon in place of
+//     Hydrogen found 146 defects to 136 at 1.7 times the cost
+//     (docs/replay/2026-12-core-agent-deep-and-rules.md).
 const DefaultLanes = "light=claude-sonnet-5-5:omissions;" +
 	"default=claude-sonnet-5-5:lenses,gemini-4-hydrogen:omissions;" +
-	"deep=claude-opus-5-5:omissions,gemini-4-neon:omissions"
+	"deep=claude-opus-5-5:omissions,gemini-4-hydrogen:omissions"
 
 // ParseLanes reads a lane spec, "lane=model:style,model:style;lane=...".
 // Every lane must be given; styles are checked by the caller.

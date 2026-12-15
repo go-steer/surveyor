@@ -150,6 +150,9 @@ func TestParseLanes(t *testing.T) {
 	if got := lanes[Default]; len(got) != 2 || got[1] != (PassSpec{"gemini-4-hydrogen", "omissions"}) {
 		t.Errorf("default lane = %v", got)
 	}
+	if got := lanes[Deep]; len(got) != 2 || got[0].Model != "claude-opus-5-5" || got[1] != (PassSpec{"gemini-4-hydrogen", "omissions"}) {
+		t.Errorf("deep lane = %v", got)
+	}
 	for _, bad := range []string{
 		"light=a:b;default=a:b",                    // no deep lane
 		"light=a:b;default=a:b;deep=a",             // pass without a style

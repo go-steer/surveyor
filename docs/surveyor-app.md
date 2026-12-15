@@ -305,14 +305,17 @@ lane, and why it was picked, is named in the review's footer, in the
 |---|---|---|---|
 | light | every changed file is docs, tests or generated | Sonnet, one pass with the completeness check (`omissions`) | about $0.60 |
 | default | everything else | Sonnet `lenses` (three passes) and one Gemini 4 Hydrogen `omissions` pass | about $4.20 |
-| deep | a sensitive path, over 1000 changed lines, over 8 directories, or the `review:deep` label | one Opus 5.5 and one Gemini 4 Neon `omissions` pass | about $8 |
+| deep | a sensitive path, over 1000 changed lines, over 8 directories, or the `review:deep` label | one Opus 5.5 and one Gemini 4 Hydrogen `omissions` pass | about $7 |
 
 Every lane verifies with Sonnet (`SURVEYOR_VERIFY_MODEL`). The numbers come
 from the replay harness (`docs/replay.md`): a second model family finds
 defects a second pass on the same model misses. On the held-out set, Sonnet
 `lenses` plus one Hydrogen pass found 57 of 71 defects and 13 of 21 known
-bugs, against 52 and 10 with a second Sonnet pass. Opus plus Neon was the
-strongest pair measured (93 of 126 defects, 19 of 25 known bugs).
+bugs, against 52 and 10 with a second Sonnet pass. On the 25 deep-lane pull
+requests of the December replay, Opus plus Hydrogen found 136 of 174
+defects and 24 of 37 known bugs for $6.99 a review. Opus plus Neon found 146
+and 27 for $12.02, and Opus alone 111 and 21 for $2.93
+([2026-12 results](./replay/2026-12-core-agent-deep-and-rules.md)).
 
 - **The rules.**
   - Line and directory counts leave out light files.
