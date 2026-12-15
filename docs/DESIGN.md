@@ -31,6 +31,7 @@ any GitHub org it is installed in.
 | 2026-11-25 | Coding agents act as the maintainer; deckhand is not used for PRs | The target flow is agents writing as the maintainer, surveyor approving, a merge queue merging. As PR author, the maintainer is also the squash author, so the attribution rule holds without the rebase workaround ([agent-identity.md](./agent-identity.md)) |
 | 2026-11-24 | Repo admins are the only ruleset bypass, in "pull requests only" mode; `v*` tags are admin-only | A solo maintainer can't approve their own PRs; bypass is tied to identity, so agents on the App can't use it |
 | 2026-12-15 | Deep lane: Claude Opus plus Gemini 4 Hydrogen, not Neon | On the 25 deep-lane PRs of the December replay, Hydrogen found 136 defects to Neon's 146 (114 of them the same) for 58% of the cost ($6.99 against $12.02 a review), and 24 known bugs to Neon's 27; each deep arm ran once, so that gap is not measured against run-to-run noise ([results](./replay/2026-12-core-agent-deep-and-rules.md)) |
+| 2026-12-15 | surveyor approves when its thread-gated check passes, starting with surveyor and core-agent | Approval follows a computed check (§6.2), so the model never decides it. Two repos first, one of them busy, before widening; each approval is dismissed when the check fails again |
 
 ## 2. Non-goals
 
@@ -458,7 +459,9 @@ the existing backlog doesn't block adoption.
    k8s-lookout for about two weeks. Measure the share of findings that get
    fixed, cost per review, and latency.
 4. **Enforce.** Org ruleset requires the `surveyor` check and one approval;
-   surveyor's approval counts. Repos switch to `mode: enforce`.
+   surveyor's approval counts. Repos switch to `mode: enforce`. Approvals
+   start in go-steer/surveyor and go-steer/core-agent
+   (`SURVEYOR_APPROVE_REPOS`), and widen one repository at a time.
 5. **Retire the self-attested gate.** `review-gate` checks surveyor's verdict
    instead of the PR description's "Adversarial review" section.
 

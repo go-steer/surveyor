@@ -65,6 +65,10 @@ type Reviewer struct {
 	// Mode is ModeShadow (the default) or ModeEnforce: whether the check
 	// gates on open blocking findings.
 	Mode string
+	// ApproveRepos lists the repositories (owner/name, lower case) where surveyor,
+	// in enforce mode, approves a pull request whose check passed
+	// (approve.go). Elsewhere its reviews only comment.
+	ApproveRepos map[string]bool
 	// PriorWait bounds how long an unchanged head waits for an earlier
 	// review of its change to finish; 0 means 3 minutes.
 	PriorWait time.Duration
@@ -80,6 +84,12 @@ type Reviewer struct {
 	// regateMu serializes check re-evaluations, so two threads resolved
 	// at once can't land their updates out of order.
 	regateMu sync.Mutex
+
+	// owned caches each head's owned-path verdict for approvals
+	// (approve.go), so passing pull requests re-checked on every
+	// reconcile pass don't fetch CODEOWNERS and their files each time.
+	ownedMu sync.Mutex
+	owned   map[string]ownedVerdict
 }
 
 // token returns an installation token valid for at least ten minutes.
@@ -143,6 +153,10 @@ func (r *Reviewer) Run(ctx context.Context, j Job) (err error) {
 		if checkID, err = g.startCheck(ctx, j.Repo, j.Number, j.HeadSHA); err != nil {
 			return err
 		}
+		// The head's check is in progress again, so no approval
+		// stands: neither one of an earlier push, nor one of this head
+		// from before a re-run.
+		r.syncApproval(ctx, log, g, j.Repo, j.Number, j.HeadSHA, false)
 	}
 	rec := Record{Repo: j.Repo, Number: j.Number, HeadSHA: j.HeadSHA, Author: j.Author, Mode: r.mode()}
 	defer func() {
@@ -175,6 +189,7 @@ func (r *Reviewer) Run(ctx context.Context, j Job) (err error) {
 			if checkID != 0 {
 				r.finishCheckReliably(fin, log, g, j.Repo, checkID, "failure", checkOutput{Title: "Review failed: re-run this check",
 					Summary: "surveyor could not finish this review: " + err.Error() + "\n\nRe-run this check to try again."})
+				r.syncApproval(fin, log, g, j.Repo, j.Number, j.HeadSHA, false)
 			}
 		}
 		if perr := r.Store.put(fin, rec); perr != nil {
@@ -218,7 +233,11 @@ func (r *Reviewer) Run(ctx context.Context, j Job) (err error) {
 			if err != nil {
 				return err
 			}
-			return g.finishCheck(ctx, j.Repo, checkID, conclusion, out)
+			if err := g.finishCheck(ctx, j.Repo, checkID, conclusion, out); err != nil {
+				return err
+			}
+			r.settleApproval(ctx, log, g, j, out, 0)
+			return nil
 		}
 		return g.finishCheck(ctx, j.Repo, checkID, "neutral", noChangeSummary(m))
 	}
@@ -691,14 +710,24 @@ func (r *Reviewer) finishPublished(ctx context.Context, log *slog.Logger, g *gh,
 	if err := g.finishCheck(ctx, j.Repo, checkID, conclusion, out); err != nil {
 		return err
 	}
-	// A thread resolved or unresolved while the review ran found the
-	// check in progress and was skipped: count again now it's complete.
-	if strings.Contains(out.Summary, gateMarker) {
-		if _, err := r.regate(ctx, log, g, j.Repo, j.Number, threaded, false); err != nil {
-			log.Warn("re-evaluating the check failed", "repo", j.Repo, "pr", j.Number, "err", err)
-		}
-	}
+	r.settleApproval(ctx, log, g, j, out, threaded)
 	return nil
+}
+
+// settleApproval follows a check the job just completed. A thread
+// resolved or unresolved while the review ran found the check in progress
+// and was skipped, so a thread-gated check is counted again now it's
+// complete, under regate's lock; the re-evaluation also approves the
+// head, or withdraws approval. Any other check doesn't pass the gate, so
+// no approval stands.
+func (r *Reviewer) settleApproval(ctx context.Context, log *slog.Logger, g *gh, j Job, out checkOutput, threaded int) {
+	if !strings.Contains(out.Summary, gateMarker) {
+		r.syncApproval(ctx, log, g, j.Repo, j.Number, j.HeadSHA, false)
+		return
+	}
+	if _, err := r.regate(ctx, log, g, j.Repo, j.Number, threaded, false); err != nil {
+		log.Warn("re-evaluating the check failed", "repo", j.Repo, "pr", j.Number, "err", err)
+	}
 }
 
 // superseded reports whether a job ended because a newer head cancelled

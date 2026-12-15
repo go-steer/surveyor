@@ -123,6 +123,7 @@ func (r *Reviewer) regate(ctx context.Context, log *slog.Logger, g *gh, repo str
 	}
 	conclusion, out := gate(max(open, floor), checkOutput{Title: l.Output.Title, Summary: l.Output.Summary})
 	if conclusion == l.Conclusion && out.Title == l.Output.Title {
+		r.syncApproval(ctx, log, g, repo, number, head, conclusion == "success")
 		return &l, nil
 	}
 	log.Info("check re-evaluated", "repo", repo, "pr", number, "head", short(head), "open_blocking", open, "conclusion", conclusion)
@@ -130,6 +131,7 @@ func (r *Reviewer) regate(ctx context.Context, log *slog.Logger, g *gh, repo str
 		return nil, err
 	}
 	l.Conclusion, l.Output.Title, l.Output.Summary = conclusion, out.Title, out.Summary
+	r.syncApproval(ctx, log, g, repo, number, head, conclusion == "success")
 	return &l, nil
 }
 
@@ -211,6 +213,7 @@ func (r *Reviewer) failHeadCheck(ctx context.Context, log *slog.Logger, g *gh, r
 			}
 		}
 		if err = g.completedCheck(ctx, repo, number, head, conclusion, out); err == nil {
+			r.syncApproval(ctx, log, g, repo, number, head, false)
 			return nil
 		}
 		log.Warn("failing the head failed", "repo", repo, "pr", number, "attempt", i+1, "err", err)

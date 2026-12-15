@@ -157,7 +157,13 @@ func (rc *Reconciler) reconcilePR(ctx context.Context, g *gh, inst int64, repo s
 	// unknown, no final review starts this pass.
 	finalOK := true
 	if rc.Reviewer.enforcing() && len(runs) > 0 {
-		if l := latestRun(runs); l.Status == "completed" && strings.Contains(l.Output.Summary, gateMarker) {
+		l := latestRun(runs)
+		if l.Status == "completed" && !strings.Contains(l.Output.Summary, gateMarker) && l.Conclusion != "success" {
+			// A failed review's check: retry withdrawing an approval
+			// whose dismissal was lost.
+			rc.Reviewer.syncApproval(ctx, rc.log(), g, repo, pr.Number, pr.Head.SHA, false)
+		}
+		if l.Status == "completed" && strings.Contains(l.Output.Summary, gateMarker) {
 			now, err := rc.Reviewer.regate(ctx, rc.log(), g, repo, pr.Number, 0, false)
 			switch {
 			case err != nil:
