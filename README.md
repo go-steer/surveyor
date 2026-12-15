@@ -48,8 +48,8 @@ GitHub token from `GH_TOKEN`, `GITHUB_TOKEN` or `gh auth token`.
   models are reached on Vertex AI through Workload Identity.
 - **Two model families review each change.** Each pull request is routed
   to a lane (docs/surveyor-app.md, "Routing"): Claude Sonnet plus a Gemini
-  4 Hydrogen pass for most pull requests, Claude Opus plus Gemini 4 Neon
-  for risky or large ones, and Sonnet alone for docs and tests. On the
+  4 Hydrogen pass for most pull requests, Claude Opus plus Gemini 4
+  Hydrogen for risky or large ones, and Sonnet alone for docs and tests. On the
   replay harness a second model family finds defects that a second pass
   on the same model misses.
 - **Deterministic checks run first.** surveyor reviews after the repo's

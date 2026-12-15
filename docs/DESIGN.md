@@ -30,6 +30,7 @@ any GitHub org it is installed in.
 | 2026-11-24 | GCP project `go-steer-drydock` hosts the surveyor service and the deckhand key | One project for go-steer automation, apart from the shared demo project |
 | 2026-11-25 | Coding agents act as the maintainer; deckhand is not used for PRs | The target flow is agents writing as the maintainer, surveyor approving, a merge queue merging. As PR author, the maintainer is also the squash author, so the attribution rule holds without the rebase workaround ([agent-identity.md](./agent-identity.md)) |
 | 2026-11-24 | Repo admins are the only ruleset bypass, in "pull requests only" mode; `v*` tags are admin-only | A solo maintainer can't approve their own PRs; bypass is tied to identity, so agents on the App can't use it |
+| 2026-12-15 | Deep lane: Claude Opus plus Gemini 4 Hydrogen, not Neon | On the 25 deep-lane PRs of the December replay, Hydrogen found 136 defects to Neon's 146 (114 of them the same) for 58% of the cost ($6.99 against $12.02 a review), and 24 known bugs to Neon's 27; each deep arm ran once, so that gap is not measured against run-to-run noise ([results](./replay/2026-12-core-agent-deep-and-rules.md)) |
 
 ## 2. Non-goals
 
@@ -189,8 +190,8 @@ for the pull request and `cmd/surveyor` as the command.
 |---|---|---|---|
 | Default | Claude Sonnet 5.5 (`claude-sonnet-5-5`) | $2 / $10 | Every PR not escalated |
 | Deep | Claude Opus 5.5 (`claude-opus-5-5`) | $4 / $20 | Escalated PRs |
-| Second opinion | Gemini 4 Neon (`gemini-4-neon`) | $3 / $15 | Added on deep-lane PRs (configurable) |
-| Cheap Gemini | Gemini 4 Hydrogen (`gemini-4-hydrogen`) | $1.50 / $7.50 | Orgs that want Gemini only; trivial PRs |
+| Second opinion | Gemini 4 Hydrogen (`gemini-4-hydrogen`) | $1.50 / $7.50 | A second model family on default and deep PRs (configurable) |
+| Stronger Gemini | Gemini 4 Neon (`gemini-4-neon`) | $3 / $15 | Measured on deep PRs: 146 defects to Hydrogen's 136, at 1.7 times the cost |
 
 Prices are list prices as of 2026-11-24 (Claude: Anthropic first-party rates;
 Vertex pricing can differ). Gemini figures come from third-party write-ups
@@ -363,7 +364,7 @@ defaults:
   models:
     default: claude-sonnet-5-5
     deep: claude-opus-5-5
-    second_opinion: gemini-4-neon
+    second_opinion: gemini-4-hydrogen
   escalate:
     max_lines: 400
     max_packages: 3

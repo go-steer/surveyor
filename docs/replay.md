@@ -430,3 +430,13 @@ every reviewer to be compared again as well.
 3. **CodeRabbit's hosted bot**, replayed through PRs on a scratch repo.
 4. **Each configuration run several times**, to put error bars on
    these numbers.
+
+## Deep lane and codified rules (2026-12-15)
+
+The second finder on the deep lane, and six cross-component rules against a
+no-rules control. Results are in
+[`replay/2026-12-core-agent-deep-and-rules.md`](./replay/2026-12-core-agent-deep-and-rules.md).
+- **Deep lane:** Opus plus Hydrogen found 136 defects to Opus plus Neon's
+  146, 114 of them the same, at 58% of the cost. Deep now uses Hydrogen.
+- **Rules:** they caught all five bugs they were written from, with no false
+  alarms, but did little for the held-out bugs.
