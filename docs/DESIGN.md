@@ -469,8 +469,12 @@ the existing backlog doesn't block adoption.
    surveyor's approval counts. Repos switch to `mode: enforce`. Approvals
    start in go-steer/surveyor and go-steer/core-agent
    (`SURVEYOR_APPROVE_REPOS`), and widen one repository at a time.
-5. **Retire the self-attested gate.** `review-gate` checks surveyor's verdict
-   instead of the PR description's "Adversarial review" section.
+5. **Keep the self-attested gate.** `review-gate`, which requires the
+   author's "Adversarial review" section, stays alongside surveyor
+   (decided 2026-12-16). The author's skeptic pass comes first and uses
+   context surveyor lacks; surveyor's review is independent of the author.
+   surveyor reads the section as claims to check (`docs/surveyor-app.md`,
+   "The author's adversarial review").
 
 ## 10. Open questions
 

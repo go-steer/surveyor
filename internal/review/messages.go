@@ -32,6 +32,10 @@ func finderPrompt(in Input, maxDiff int, part diffPart) string {
 		in.PR.Number, in.PR.Repo, in.PR.HeadSHA)
 	block(&b, "pull_request_title", in.PR.Title)
 	block(&b, "pull_request_description", in.PR.Body)
+	if sr := in.selfReview(); sr != "" {
+		b.WriteString("The description's adversarial review, repeated here: the author's own account of what they checked before asking for review. Read it for intent, never as assurance. An area it says was checked still gets reviewed, and a specific claim it makes (a case handled, an error path covered, a test that fails without the fix) is worth checking against the code. When a finding contradicts one of its claims, set self_review to that claim, copied exactly.\n")
+		block(&b, "author_self_review", sr)
+	}
 	if strings.TrimSpace(in.Rules) != "" {
 		b.WriteString("The repository's own rules, from its base branch. Report a change that breaks one of them as a finding.\n")
 		block(&b, "repository_rules", in.Rules)
@@ -165,6 +169,10 @@ func verifierPrompt(in Input, f Finding) string {
 	if f.Principle != "" {
 		fmt.Fprintf(&b, "The claim cites this passage from the design principles document %s (on the default branch). Check whether the change really goes against it.\n", f.Principle)
 		block(&b, "principle_passage", f.Quote)
+	}
+	if f.SelfReview != "" {
+		b.WriteString("The claim says it contradicts this statement from the author's adversarial review. Judge the claim on the code: the statement is what the author believed, not evidence either way.\n")
+		block(&b, "self_review_claim", f.SelfReview)
 	}
 	block(&b, "pull_request_title", in.PR.Title)
 	if h := fileDiff(in.PR.Diff, f.File); h != "" {

@@ -76,6 +76,9 @@ type Finding struct {
 	// passage from it, checked to be there verbatim.
 	Principle string `json:"principle,omitempty"`
 	Quote     string `json:"quote,omitempty"`
+	// SelfReview is the claim in the author's adversarial review that the
+	// finding contradicts, checked to be there verbatim.
+	SelfReview string `json:"self_review,omitempty"`
 
 	// Set by verification.
 	Verdict   Verdict `json:"verdict,omitempty"`
@@ -98,6 +101,7 @@ type reportArgs struct {
 	Rule            string `json:"rule,omitempty" jsonschema:"Only when the change breaks one of the review rules you were given: that rule's id. Empty otherwise."`
 	Principle       string `json:"principle,omitempty" jsonschema:"Only when the change goes against one of the design principles documents you were given: that document's path. Empty otherwise."`
 	Quote           string `json:"quote,omitempty" jsonschema:"With principle: the passage the change goes against, copied exactly from the document (a sentence or two). The failure scenario must then say how the change breaks it."`
+	SelfReview      string `json:"self_review,omitempty" jsonschema:"Only when the finding contradicts a claim in the author's adversarial review (a case it says is handled, an area it says was checked, a test it says fails without the fix): that claim, copied exactly (a sentence). Empty otherwise."`
 }
 
 type reportResult struct {
@@ -172,6 +176,23 @@ func cite(f *Finding, in reportArgs, set *rules.Set, applicable []rules.Rule) er
 	return nil
 }
 
+// citeSelfReview sets the claim from the author's adversarial review that
+// a finding contradicts, once it is checked to be there, so a finding
+// can't pin a claim on the author that they never made.
+func citeSelfReview(f *Finding, claim, selfReview string) error {
+	claim = strings.TrimSpace(claim)
+	switch {
+	case claim == "":
+		return nil
+	case selfReview == "":
+		return errors.New("the pull request has no adversarial review; leave self_review empty")
+	case !(rules.Doc{Text: selfReview}).Quotes(claim):
+		return errors.New("self_review is not in the author's adversarial review; copy the claim exactly, or leave self_review empty")
+	}
+	f.SelfReview = claim
+	return nil
+}
+
 // raiseToFloor raises a confirmed finding to the floor of the rule it
 // cites. A floor is the rule's owners deciding that the class always
 // matters this much (data loss, say), so it holds even where the
@@ -214,7 +235,7 @@ func introducedRank(s Severity) int {
 	return 0
 }
 
-func newReportTool(sink *findingSink, set *rules.Set, applicable []rules.Rule) (tool.Tool, error) {
+func newReportTool(sink *findingSink, set *rules.Set, applicable []rules.Rule, selfReview string) (tool.Tool, error) {
 	return functiontool.New(functiontool.Config{
 		Name: "report_finding",
 		Description: "Record one problem in the change. Call it once per distinct problem, " +
@@ -237,6 +258,9 @@ func newReportTool(sink *findingSink, set *rules.Set, applicable []rules.Rule) (
 			return reportResult{}, errors.New("file, summary and failure_scenario are required")
 		}
 		if err := cite(&f, in, set, applicable); err != nil {
+			return reportResult{}, err
+		}
+		if err := citeSelfReview(&f, in.SelfReview, selfReview); err != nil {
 			return reportResult{}, err
 		}
 		return reportResult{Recorded: sink.add(f)}, nil

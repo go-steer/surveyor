@@ -482,7 +482,7 @@ func run(ctx context.Context, a *agent.Agent, prompt string, tracker *usage.Trac
 }
 
 func runFinder(ctx context.Context, in Input, opt Options, tracker *usage.Tracker, sink *findingSink, model adkmodel.LLM, instruction, prompt string) (AgentRun, error) {
-	report, err := newReportTool(sink, in.Codified, in.applicableRules())
+	report, err := newReportTool(sink, in.Codified, in.applicableRules(), in.selfReview())
 	if err != nil {
 		return AgentRun{}, err
 	}
