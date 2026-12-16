@@ -37,7 +37,7 @@ func prJSON(head, association, userType, headRepo string, draft bool) string {
 	if headRepo != "" {
 		repo = fmt.Sprintf(`{"full_name":%q}`, headRepo)
 	}
-	return fmt.Sprintf(`{"draft":%t,"author_association":%q,"user":{"type":%q},"head":{"sha":%q,"repo":%s},"base":{"ref":"main"}}`,
+	return fmt.Sprintf(`{"draft":%t,"author_association":%q,"user":{"login":"author","type":%q},"head":{"sha":%q,"repo":%s},"base":{"ref":"main"}}`,
 		draft, association, userType, head, repo)
 }
 
@@ -72,6 +72,8 @@ func TestSyncApproval(t *testing.T) {
 		pass          bool
 		pr, reviews   string
 		files, owners string
+		permission    string
+		permStatus    int
 		repos         map[string]bool
 		mode          string
 		wantApprove   bool
@@ -87,8 +89,17 @@ func TestSyncApproval(t *testing.T) {
 		{name: "a failed check withdraws approval", pass: false, pr: member, reviews: "[" + approvalJSON(5, headNew) + "]", wantDismissed: 1},
 		{name: "a fork", pass: true, pr: prJSON(headNew, "MEMBER", "User", "someone/r", false), files: files},
 		{name: "a deleted fork", pass: true, pr: prJSON(headNew, "MEMBER", "User", "", false), files: files},
-		{name: "a first-time contributor", pass: true, pr: prJSON(headNew, "FIRST_TIME_CONTRIBUTOR", "User", "o/r", false), files: files},
-		{name: "an outside contributor", pass: true, pr: prJSON(headNew, "CONTRIBUTOR", "User", "o/r", false), files: files},
+		{name: "a first-time contributor", pass: true, pr: prJSON(headNew, "FIRST_TIME_CONTRIBUTOR", "User", "o/r", false), files: files, permission: "read"},
+		{name: "an outside contributor", pass: true, pr: prJSON(headNew, "CONTRIBUTOR", "User", "o/r", false), files: files, permission: "read"},
+		{name: "a deleted author has no access", pass: true, pr: prJSON(headNew, "CONTRIBUTOR", "User", "o/r", false), files: files,
+			reviews: "[" + approvalJSON(5, headNew) + "]", wantDismissed: 1},
+		{name: "a failed access lookup withdraws approval", pass: true, pr: prJSON(headNew, "CONTRIBUTOR", "User", "o/r", false), files: files,
+			permStatus: http.StatusBadGateway, reviews: "[" + approvalJSON(5, headNew) + "]", wantDismissed: 1},
+		// A private organization member shows as CONTRIBUTOR to an App.
+		{name: "a contributor with write access approves", pass: true, pr: prJSON(headNew, "CONTRIBUTOR", "User", "o/r", false), files: files,
+			permission: "write", wantApprove: true},
+		{name: "a contributor with admin access approves", pass: true, pr: prJSON(headNew, "CONTRIBUTOR", "User", "o/r", false), files: files,
+			permission: "admin", wantApprove: true},
 		{name: "a bot", pass: true, pr: prJSON(headNew, "MEMBER", "Bot", "o/r", false), files: files},
 		{name: "a draft", pass: true, pr: prJSON(headNew, "OWNER", "User", "o/r", true), files: files},
 		{name: "a newer head", pass: true, pr: prJSON("newer", "OWNER", "User", "o/r", false), files: files},
@@ -104,7 +115,7 @@ func TestSyncApproval(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			es := newEnforceServer(t)
-			es.pr, es.files, es.codeowners = c.pr, c.files, c.owners
+			es.pr, es.files, es.codeowners, es.permission, es.permissionStatus = c.pr, c.files, c.owners, c.permission, c.permStatus
 			es.reviewList = c.reviews
 			if es.reviewList == "" {
 				es.reviewList = "[]"
@@ -162,6 +173,26 @@ func TestSyncApprovalWithdrawsWhenHeadMoves(t *testing.T) {
 	approvingReviewer(t, es.URL).syncApproval(context.Background(), slog.New(slog.DiscardHandler), &gh{token: "t", baseURL: es.URL}, "o/r", 7, headNew, true)
 	if len(es.approvals()) != 1 || len(es.dismissed) != 1 {
 		t.Errorf("approvals %v, dismissed %v; want the approval posted, then withdrawn", es.approvals(), es.dismissed)
+	}
+}
+
+// Revoked access is seen on the next pass, not after the cache expires.
+func TestSyncApprovalSeesRevokedAccess(t *testing.T) {
+	es := newEnforceServer(t)
+	es.pr, es.reviewList, es.files = prJSON(headNew, "CONTRIBUTOR", "User", "o/r", false), "[]", `[{"filename":"a.go"}]`
+	es.permission = "write"
+	rv := approvingReviewer(t, es.URL)
+	g := &gh{token: "t", baseURL: es.URL}
+	rv.syncApproval(context.Background(), slog.New(slog.DiscardHandler), g, "o/r", 7, headNew, true)
+	if len(es.approvals()) != 1 {
+		t.Fatalf("approvals = %v, want one", es.approvals())
+	}
+	es.mu.Lock()
+	es.permission, es.reviewList = "read", "["+approvalJSON(5, headNew)+"]"
+	es.mu.Unlock()
+	rv.syncApproval(context.Background(), slog.New(slog.DiscardHandler), g, "o/r", 7, headNew, true)
+	if len(es.dismissed) != 1 {
+		t.Errorf("dismissed %v; revoked access should withdraw the approval", es.dismissed)
 	}
 }
 

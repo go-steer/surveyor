@@ -78,6 +78,10 @@ type enforceServer struct {
 	// filesGets counts reads of the changed files; codeownersStatus,
 	// when set, fails CODEOWNERS reads with that status.
 	filesGets, codeownersStatus int
+	// permission is the PR author's access to the repository (404 when
+	// empty); permissionStatus, when set, fails the lookup with it.
+	permission       string
+	permissionStatus int
 }
 
 func newEnforceServer(t *testing.T) *enforceServer {
@@ -104,6 +108,10 @@ func newEnforceServer(t *testing.T) *enforceServer {
 			w.WriteHeader(es.codeownersStatus)
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/contents/.github/CODEOWNERS" && es.codeowners != "":
 			_, _ = io.WriteString(w, es.codeowners)
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/repos/o/r/collaborators/") && es.permissionStatus != 0:
+			w.WriteHeader(es.permissionStatus)
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/repos/o/r/collaborators/") && es.permission != "":
+			_, _ = fmt.Fprintf(w, `{"permission":%q}`, es.permission)
 		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/dismissals"):
 			es.dismissed = append(es.dismissed, r.URL.Path)
 			_, _ = io.WriteString(w, `{}`)

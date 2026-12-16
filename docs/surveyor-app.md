@@ -253,8 +253,10 @@ shadow mode, with `"mode": "enforce"`.
   - **Never approved** (comment only), following `docs/DESIGN.md` §6.1:
     - drafts;
     - pull requests from forks;
-    - authors who aren't an owner, member or collaborator (first-time and
-      outside contributors);
+    - authors who are neither an owner, member or collaborator nor have
+      write access to the repository (first-time and outside
+      contributors). The access check is there because an App sees a
+      private organization member as a contributor;
     - bots, dependabot included;
     - any pull request touching a path its base branch's CODEOWNERS gives
       a code owner. An unreadable CODEOWNERS counts as owning everything.
