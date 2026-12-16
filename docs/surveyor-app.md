@@ -178,8 +178,8 @@ On the App's settings page:
    - **Check run:** for "re-run" (`rerequested`) on the `surveyor` check.
    - **Pull request review, Pull request review comment, Pull request
      review thread:** recorded to the results bucket, never acted on, so
-     shadow mode can measure which inline comments, surveyor's and
-     CodeRabbit's, got a reply in their review thread, were resolved, or
+     shadow mode can measure which inline comments, surveyor's and other
+     reviewers', got a reply in their review thread, were resolved, or
      were fixed.
 
    As of 2026-11-29 the App is subscribed to Check run and the three review
@@ -271,8 +271,7 @@ shadow mode, with `"mode": "enforce"`.
 - **Inline comments are review threads.** core-agent and surveyor require
   conversation resolution before merging (go-steer's standard ruleset does
   too), so a blocking finding posted inline must be resolved before the PR
-  can merge (a reply alone doesn't count), as with CodeRabbit's or a
-  person's comment. The
+  can merge (a reply alone doesn't count), as with a person's comment. The
   verdict and the `surveyor` check stay advisory; nits and pre-existing
   findings sit in the review body, which is not a thread.
   - **Blocking findings are threads even off the diff.** GitHub accepts
