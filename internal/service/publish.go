@@ -237,6 +237,9 @@ func citation(f review.Finding) string {
 	if f.Principle != "" {
 		fmt.Fprintf(&b, "\n\nPrinciple, from `%s`: “%s”", f.Principle, oneLine(f.Quote))
 	}
+	if f.SelfReview != "" {
+		fmt.Fprintf(&b, "\n\nThe description's adversarial review says: “%s”", oneLine(f.SelfReview))
+	}
 	return b.String()
 }
 

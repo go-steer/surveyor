@@ -509,6 +509,24 @@ rules:
   The first run, on core-agent's 136 threads from November plus two judged
   replays, proposed 16 rules for $1.18.
 
+## The author's adversarial review
+
+Repositories with a `review-gate` check ask the author of a pull request to
+record their own skeptic pass in the description, under an "Adversarial
+review" heading or in a paragraph starting "Adversarial review:".
+
+- **The finder gets it as claims to test, not assurance.** It still reviews
+  an area the section says was checked. It also checks the section's
+  specific claims against the code, such as a case handled, an error path
+  covered, or a test that fails without the fix.
+- **A finding can name the claim it contradicts** (`self_review`). The
+  claim must appear in the section verbatim, so a finding can't pin a
+  claim on the author that they never made. The comment quotes it, and the
+  results bucket records it, so self-reviews can be measured: how often a
+  blocking finding falls in an area the author said they checked.
+- **The verifier sees the claim as what the author believed**, not as
+  evidence either way.
+
 ## Severity
 
 A finding is one of:
