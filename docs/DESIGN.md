@@ -32,6 +32,7 @@ any GitHub org it is installed in.
 | 2026-11-24 | Repo admins are the only ruleset bypass, in "pull requests only" mode; `v*` tags are admin-only | A solo maintainer can't approve their own PRs; bypass is tied to identity, so agents on the App can't use it |
 | 2026-12-15 | Deep lane: Claude Opus plus Gemini 4 Hydrogen, not Neon | On the 25 deep-lane PRs of the December replay, Hydrogen found 136 defects to Neon's 146 (114 of them the same) for 58% of the cost ($6.99 against $12.02 a review), and 24 known bugs to Neon's 27; each deep arm ran once, so that gap is not measured against run-to-run noise ([results](./replay/2026-12-core-agent-deep-and-rules.md)) |
 | 2026-12-15 | surveyor approves when its thread-gated check passes, starting with surveyor and core-agent | Approval follows a computed check (§6.2), so the model never decides it. Two repos first, one of them busy, before widening; each approval is dismissed when the check fails again |
+| 2026-12-16 | surveyor never writes code: no fixes, no pushes; the PR's author fixes findings, or later a separate fixer agent whose pushes surveyor reviews like any other | An approval is independent only if someone else wrote the code, and "approval of the most recent push" can't come from the pusher. One App key that can both push and approve org-wide would be enough to merge anything. surveyor reads untrusted diffs, so a reviewer that can push is a better prompt-injection target. Findings show a fix as a plain code block, never a suggestion block, which would commit with a bot co-author (§6.6) |
 
 ## 2. Non-goals
 
@@ -268,11 +269,15 @@ and the verifier pass runs in a separate context.
   agent App's `contents: write` would otherwise allow pushing a release tag.
 
 **Applied to this repo on 2026-11-24** (rulesets `main` and `release tags`),
-with one difference: the required approval count was 0 until surveyor
-approved, so non-owned changes didn't need a bypass in the meantime. On
-2026-12-16 it went to 1, and the ruleset began requiring the `test`, `lint`
-and `surveyor` checks, each pinned to the app that posts it (GitHub Actions,
-the surveyor App).
+with one difference: the gate is surveyor's check, not an approval count.
+Since 2026-12-16 the ruleset requires the `test`, `lint` and `surveyor`
+checks, each pinned to the app that posts it (GitHub Actions, the surveyor
+App), with 0 required approvals and "approval of the most recent push" off.
+GitHub doesn't count the App's approval without contents write (§10.2), so
+the `surveyor` check, which passes only for a complete review with no open
+blocking thread, decides instead; surveyor's approval stays as a visible
+signal. Code-owner review is still required, so owned paths still need a
+person.
 
 ### 6.4 How bots are kept from editing CODEOWNERS
 
@@ -471,9 +476,12 @@ the existing backlog doesn't block adoption.
 
 1. **Squash-merge credit.** Confirm who GitHub records as the author of a
    squash commit for a PR opened by `go-steer-deckhand` (agent-identity.md).
-2. **Approval counting.** Confirm by test which App permission makes
-   surveyor's approval count toward required reviews (pull requests write
-   vs. contents write), and keep the minimum that works.
+2. **Approval counting.** Answered 2026-12-16 by test (surveyor#40): with
+   pull requests write and contents read, GitHub records the App's
+   approval but doesn't count it toward required reviews. Community tests
+   report it counts with contents write. Rather than let the App push,
+   the required `surveyor` check is the gate (§6.3), as Claude Approvals
+   gates on its check.
 3. **Second human code owner.** With a single code owner, owned-path PRs
    wait whenever that person is away.
 4. **Where findings history lives** (BigQuery, Cloud SQL, or files in a
