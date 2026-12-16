@@ -268,9 +268,11 @@ and the verifier pass runs in a separate context.
   agent App's `contents: write` would otherwise allow pushing a release tag.
 
 **Applied to this repo on 2026-11-24** (rulesets `main` and `release tags`),
-with one difference: the required approval count is 0 until the surveyor App
-exists, so non-owned changes don't need a bypass in the meantime. Raise it to
-1 when surveyor starts approving.
+with one difference: the required approval count was 0 until surveyor
+approved, so non-owned changes didn't need a bypass in the meantime. On
+2026-12-16 it went to 1, and the ruleset began requiring the `test`, `lint`
+and `surveyor` checks, each pinned to the app that posts it (GitHub Actions,
+the surveyor App).
 
 ### 6.4 How bots are kept from editing CODEOWNERS
 

@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -56,7 +57,12 @@ func (r *Reviewer) syncApproval(ctx context.Context, log *slog.Logger, g *gh, re
 		return
 	}
 	if err := r.doSyncApproval(ctx, log, g, repo, number, head, pass); err != nil {
-		log.Warn("syncing the approval failed", "repo", repo, "pr", number, "head", short(head), "err", err)
+		// A lasting failure recurs on every reconcile pass: warn once.
+		level := slog.LevelDebug
+		if r.firstNotice(fmt.Sprintf("%s#%d@%s:error:%v", strings.ToLower(repo), number, head, err)) {
+			level = slog.LevelWarn
+		}
+		log.Log(ctx, level, "syncing the approval failed", "repo", repo, "pr", number, "head", short(head), "err", err)
 	}
 }
 
@@ -76,9 +82,12 @@ func (r *Reviewer) doSyncApproval(ctx context.Context, log *slog.Logger, g *gh, 
 		return err
 	}
 	why := "the check didn't pass"
+	var checkErr error
 	if pass {
-		if why, err = r.notApprovable(ctx, g, repo, number, pr); err != nil {
-			return err
+		if why, checkErr = r.notApprovable(ctx, g, repo, number, pr); checkErr != nil {
+			// Failing closed: what couldn't be checked can't stay
+			// approved either.
+			why = "surveyor couldn't check whether it may approve"
 		}
 	}
 	approved := false
@@ -97,9 +106,17 @@ func (r *Reviewer) doSyncApproval(ctx context.Context, log *slog.Logger, g *gh, 
 		log.Info("approval dismissed", "repo", repo, "pr", number, "commit", short(a.CommitID), "why", reason)
 	}
 	switch {
+	case checkErr != nil:
+		return checkErr
 	case why != "":
 		if pass {
-			log.Info("not approving", "repo", repo, "pr", number, "head", short(head), "why", why)
+			// Reconcile passes re-check a passing head every few minutes;
+			// say why once.
+			level := slog.LevelDebug
+			if r.firstNotice(fmt.Sprintf("%s#%d@%s:%s", strings.ToLower(repo), number, head, why)) {
+				level = slog.LevelInfo
+			}
+			log.Log(ctx, level, "not approving", "repo", repo, "pr", number, "head", short(head), "why", why)
 		}
 		return nil
 	case approved:
@@ -132,7 +149,8 @@ type pullState struct {
 	Draft             bool   `json:"draft"`
 	AuthorAssociation string `json:"author_association"`
 	User              struct {
-		Type string `json:"type"`
+		Login string `json:"login"`
+		Type  string `json:"type"`
 	} `json:"user"`
 	Head struct {
 		SHA  string `json:"sha"`
@@ -167,9 +185,9 @@ type ownedVerdict struct {
 // gate already decided the review passed. Following DESIGN.md §6.1,
 // surveyor doesn't approve:
 //   - a draft;
-//   - a pull request from a fork, or by anyone who isn't an owner,
-//     member or collaborator (first-time and outside contributors), or by
-//     a bot;
+//   - a pull request from a fork, or by a bot, or by anyone who is
+//     neither an owner, member or collaborator nor has write access to
+//     the repository (first-time and outside contributors);
 //   - one touching a path in CODEOWNERS, which needs its code owner.
 func (r *Reviewer) notApprovable(ctx context.Context, g *gh, repo string, number int, pr pullState) (string, error) {
 	switch {
@@ -180,10 +198,8 @@ func (r *Reviewer) notApprovable(ctx context.Context, g *gh, repo string, number
 	case pr.User.Type == "Bot":
 		return "its author is a bot", nil
 	}
-	switch pr.AuthorAssociation {
-	case "OWNER", "MEMBER", "COLLABORATOR":
-	default:
-		return fmt.Sprintf("its author is a %s, not an owner, member or collaborator", strings.ToLower(strings.ReplaceAll(pr.AuthorAssociation, "_", " "))), nil
+	if why, err := g.untrustedAuthor(ctx, repo, pr); why != "" || err != nil {
+		return why, err
 	}
 	key := fmt.Sprintf("%s#%d@%s:%s", strings.ToLower(repo), number, pr.Head.SHA, pr.Base.Ref)
 	now := time.Now()
@@ -209,6 +225,65 @@ func (r *Reviewer) notApprovable(ctx context.Context, g *gh, repo string, number
 	}
 	r.owned[key] = ownedVerdict{why: why, at: now}
 	return why, nil
+}
+
+// firstNotice reports whether key is new within ownedTTL, and records it.
+func (r *Reviewer) firstNotice(key string) bool {
+	now := time.Now()
+	r.ownedMu.Lock()
+	defer r.ownedMu.Unlock()
+	if at, ok := r.noticed[key]; ok && now.Sub(at) < ownedTTL {
+		return false
+	}
+	if r.noticed == nil {
+		r.noticed = map[string]time.Time{}
+	}
+	for k, at := range r.noticed {
+		if now.Sub(at) >= ownedTTL {
+			delete(r.noticed, k)
+		}
+	}
+	r.noticed[key] = now
+	return true
+}
+
+// untrustedAuthor returns why the pull request's author keeps a bot from
+// approving it, or "" if the author doesn't. It isn't cached: access can
+// be granted or revoked at any time, and the check is one request.
+func (g *gh) untrustedAuthor(ctx context.Context, repo string, pr pullState) (string, error) {
+	switch pr.AuthorAssociation {
+	case "OWNER", "MEMBER", "COLLABORATOR":
+		return "", nil
+	}
+	// An App sees private organization membership as CONTRIBUTOR, so the
+	// author's access to the repository decides instead.
+	perm, err := g.permission(ctx, repo, pr.User.Login)
+	if err != nil {
+		return "", err
+	}
+	if perm != "admin" && perm != "write" {
+		return fmt.Sprintf("its author is a %s without write access, not an owner, member or collaborator",
+			strings.ToLower(strings.ReplaceAll(pr.AuthorAssociation, "_", " "))), nil
+	}
+	return "", nil
+}
+
+// permission returns login's access to repo: admin, write (maintain
+// included), read or none. An unknown user (a deleted account) has none.
+func (g *gh) permission(ctx context.Context, repo, login string) (string, error) {
+	if login == "" {
+		return "none", nil
+	}
+	var out struct {
+		Permission string `json:"permission"`
+	}
+	if err := g.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/collaborators/%s/permission", repo, url.PathEscape(login)), nil, &out); err != nil {
+		if ae, ok := errors.AsType[*apiError](err); ok && ae.Status == http.StatusNotFound {
+			return "none", nil
+		}
+		return "", err
+	}
+	return out.Permission, nil
 }
 
 // ownedChange returns why the pull request's files need a code owner, or

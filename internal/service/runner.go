@@ -88,8 +88,10 @@ type Reviewer struct {
 	// owned caches each head's owned-path verdict for approvals
 	// (approve.go), so passing pull requests re-checked on every
 	// reconcile pass don't fetch CODEOWNERS and their files each time.
+	// noticed records which reasons for not approving were logged.
 	ownedMu sync.Mutex
 	owned   map[string]ownedVerdict
+	noticed map[string]time.Time
 }
 
 // token returns an installation token valid for at least ten minutes.

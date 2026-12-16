@@ -71,12 +71,23 @@ func (g *gh) do(ctx context.Context, method, path string, in, out any) error {
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode/100 != 2 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return fmt.Errorf("github: %s %s: %d %s", method, path, resp.StatusCode, strings.TrimSpace(string(msg)))
+		return &apiError{Method: method, Path: path, Status: resp.StatusCode, Msg: strings.TrimSpace(string(msg))}
 	}
 	if out != nil {
 		return json.NewDecoder(resp.Body).Decode(out)
 	}
 	return nil
+}
+
+// apiError is a GitHub API response outside 2xx.
+type apiError struct {
+	Method, Path string
+	Status       int
+	Msg          string
+}
+
+func (e *apiError) Error() string {
+	return fmt.Sprintf("github: %s %s: %d %s", e.Method, e.Path, e.Status, e.Msg)
 }
 
 type checkOutput struct {
