@@ -3,13 +3,15 @@
 Setup of the App and the Google Cloud resources is in
 [docs/surveyor-app.md](../docs/surveyor-app.md). With those in place:
 
-Deploy from a clean checkout of the commit being released. The image is
-built from the working tree but tagged with the commit SHA, so any
+Every deployment is a tagged release: create the release first (see
+[Releases](#releases)), then deploy from a clean checkout of its tag. The
+image is built from the working tree but tagged with the commit SHA, so any
 uncommitted or untracked file would ship under a SHA that doesn't contain
 it.
 
 ```sh
 test -z "$(git status --porcelain)" || { echo "commit, stash or remove local changes first"; exit 1; }
+V=$(git describe --exact-match --tags --match 'v*' HEAD) || { echo "check out a release tag first"; exit 1; }
 P=go-steer-drydock R=us-central1 TAG=$(git rev-parse --short HEAD)
 IMAGE=$R-docker.pkg.dev/$P/surveyor/surveyor:$TAG
 
@@ -19,6 +21,8 @@ gcloud builds submit --project $P --region $R --tag $IMAGE .
 #   docker build -t $IMAGE . && export DOCKER_CONFIG=$(mktemp -d)
 #   gcloud auth print-access-token | docker login -u oauth2accesstoken --password-stdin https://$R-docker.pkg.dev
 #   docker push $IMAGE && rm -rf "$DOCKER_CONFIG"
+# Give the image its version tag too, however it was built:
+gcloud artifacts docker tags add $IMAGE ${IMAGE%:*}:$V
 
 # The webhook needs HTTPS. The Ingress uses a reserved global IP and a
 # Google-managed certificate. Without a domain of our own, HOSTNAME is the
@@ -48,31 +52,36 @@ the App's webhook URL (docs/surveyor-app.md step 6).
 
 ## Releases
 
-Each deployment is a release. Tag the deployed commit `vX.Y.Z` and give its
-image that tag as well as the commit SHA. The manifest keeps the SHA, so
-`kubectl` shows the exact commit that is running.
+Each deployment is a release, and the release comes first: tag the commit
+`vX.Y.Z`, then deploy from that tag (above). The image carries both the
+version and the commit SHA. The manifest keeps the SHA, so `kubectl` shows
+the exact commit that is running.
 
-Once `rollout status` reports success, add the version tag to the image in
-Artifact Registry.
-This works however the image was built. Then, only if that succeeded,
-create the release at the deployed commit:
+Once the change is merged, create the release at its commit:
 
 ```sh
-# IMAGE as deployed above. SHA is the full commit it was built from.
 # A version must be unused as a git tag and as an image tag, not only as a
 # release: gh release create reuses an existing tag, wherever it points.
+PR=NN        # the merged pull request being released
+SHA=$(gh pr view $PR --repo go-steer/surveyor --json mergeCommit -q .mergeCommit.oid)
+git fetch origin main && git merge-base --is-ancestor $SHA origin/main && git checkout --detach $SHA
+P=go-steer-drydock R=us-central1
 git ls-remote --tags origin 'v*'
-gcloud artifacts docker tags list ${IMAGE%:*} --format='value(tag)' | grep '^v'
+gcloud artifacts docker tags list $R-docker.pkg.dev/$P/surveyor/surveyor --format='value(tag)' | grep '^v'
 V=vX.Y.Z     # the next version missing from both lists
-SHA=$(git rev-parse HEAD)
-gcloud artifacts docker tags add $IMAGE ${IMAGE%:*}:$V &&
-  gh release create $V --repo go-steer/surveyor --target $SHA --generate-notes
+gh release create $V --repo go-steer/surveyor --target $SHA --generate-notes
+git fetch --tags origin && git checkout $V   # then deploy, from the top
 ```
 
 The `release tags` ruleset limits creating, moving and deleting `v*` tags
 to repository admins, so the maintainer runs the `gh release create` step.
-Agents deploy, tag the image, and hand over that command with `V` and the
-full `SHA` filled in.
+Agents hand over that command with `V` and the full `SHA` filled in, wait
+until the tag exists, and then deploy it.
+
+The one exception is a fix for a serious security bug, which may be
+deployed from its merged commit before it's tagged: skip the `V=` check and
+the `tags add` line, then right after, create the release at that commit
+and run the `tags add` line with the new `V`.
 
 Review state is in memory. A redeploy or restart interrupts running reviews:
 their `surveyor` check ends as cancelled, "Interrupted"; re-run it from the
