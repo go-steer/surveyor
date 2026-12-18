@@ -65,6 +65,9 @@ spec:
             - {name: SURVEYOR_APPROVE_REPOS, value: "go-steer/surveyor,go-steer/core-agent"}
             - {name: SURVEYOR_WORKERS, value: "2"}
             - {name: SURVEYOR_MODCACHE, value: /cache/gomod}
+            # Decision-model scores of each review's findings, recorded in
+            # shadow (docs/surveyor-app.md, "Decision-model scores"); empty: none.
+            - {name: SURVEYOR_DECIDE_MODEL, value: gemini-decision-2}
             # Empty reviews everyone; a comma-separated list limits reviews to those authors.
             - {name: SURVEYOR_AUTHORS, value: ""}
             - {name: TMPDIR, value: /tmp}

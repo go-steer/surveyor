@@ -306,6 +306,14 @@ func (s *Server) EnqueueIfIdle(j Job) bool {
 	return s.submit(j, true) == nil
 }
 
+// Go runs f in the background, outside the review workers, with a context
+// that Shutdown cancels; Shutdown waits for it. It reports false, without
+// running f, once the server is shutting down.
+func (s *Server) Go(f func(ctx context.Context)) bool {
+	s.init()
+	return s.start(func() { f(s.base) })
+}
+
 // Wait blocks until every started review has returned (tests, shutdown).
 func (s *Server) Wait() { s.wg.Wait() }
 
