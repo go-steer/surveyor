@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -175,5 +176,60 @@ func TestDecideQuestionCount(t *testing.T) {
 	}
 	if _, err := c.Decide(context.Background(), "x", many); err == nil {
 		t.Error("too many questions accepted")
+	}
+}
+
+func TestFitDiff(t *testing.T) {
+	file := func(name string, lines int) string {
+		return "diff --git a/" + name + " b/" + name + "\n" + strings.Repeat("+x\n", lines)
+	}
+	diff := file("a.go", 10) + file("big.go", 1000) + file("named.go", 400)
+	if got, cut := FitDiff(diff, nil, len(diff)); cut || got != diff {
+		t.Error("a diff that fits was changed")
+	}
+	got, cut := FitDiff(diff, map[string]bool{"named.go": true}, 2000)
+	if !cut {
+		t.Fatal("not cut")
+	}
+	if !strings.Contains(got, file("named.go", 400)) || !strings.Contains(got, file("a.go", 10)) {
+		t.Errorf("kept the wrong files:\n%.300s", got)
+	}
+	if !strings.Contains(got, "[diff of big.go left out: 1001 lines]") || strings.Contains(got, strings.Repeat("+x\n", 500)) {
+		t.Errorf("big.go not left out:\n%.300s", got)
+	}
+	if len(got) > 2000 {
+		t.Errorf("%d bytes, over the limit", len(got))
+	}
+}
+
+// A diff under the byte limit but over the token limit (dense content)
+// is cut on the retry, not resent whole.
+func TestAskAboutChangeCutsDenseDiff(t *testing.T) {
+	var inputs []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Input string `json:"input"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		inputs = append(inputs, req.Input)
+		// One token a byte, 1,000 allowed.
+		if n := len(req.Input); n > 1000 {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = fmt.Fprintf(w, `{"error":{"message":"The input token count exceeds the maximum number of tokens allowed (1000); input token count: %d."}}`, n)
+			return
+		}
+		_, _ = io.WriteString(w, okResponse)
+	}))
+	defer srv.Close()
+	file := func(name string, n int) string {
+		return "diff --git a/" + name + " b/" + name + "\n" + strings.Repeat("+x\n", n)
+	}
+	diff := file("big.go", 300) + file("small.go", 50) // ~1,100 bytes, under the 3,000-byte limit
+	_, cut, err := testClient(srv.URL).AskAboutChange(context.Background(), "H\n", diff, nil, "", map[string]Question{"q": Yes("?", "", "")}, 1000)
+	if err != nil {
+		t.Fatalf("%v (after %d requests)", err, len(inputs))
+	}
+	if !cut || len(inputs) != 2 || !strings.Contains(inputs[1], "[diff of big.go left out") || !strings.Contains(inputs[1], file("small.go", 50)) {
+		t.Errorf("cut %v after %d requests; last input:\n%.200s", cut, len(inputs), inputs[len(inputs)-1])
 	}
 }

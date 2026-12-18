@@ -17,7 +17,6 @@ package main
 import (
 	"math"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/go-steer/surveyor/internal/review"
@@ -51,29 +50,6 @@ func TestSpearman(t *testing.T) {
 	}
 	if !math.IsNaN(spearman([]float64{1, 1}, []float64{1, 2})) {
 		t.Error("constant isn't NaN")
-	}
-}
-
-func TestFitDiff(t *testing.T) {
-	file := func(name string, lines int) string {
-		return "diff --git a/" + name + " b/" + name + "\n" + strings.Repeat("+x\n", lines)
-	}
-	diff := file("a.go", 10) + file("big.go", 1000) + file("named.go", 400)
-	if got, cut := fitDiff(diff, nil, len(diff)); cut || got != diff {
-		t.Error("a diff that fits was changed")
-	}
-	got, cut := fitDiff(diff, map[string]bool{"named.go": true}, 2000)
-	if !cut {
-		t.Fatal("not cut")
-	}
-	if !strings.Contains(got, file("named.go", 400)) || !strings.Contains(got, file("a.go", 10)) {
-		t.Errorf("kept the wrong files:\n%.300s", got)
-	}
-	if !strings.Contains(got, "[diff of big.go left out: 1001 lines]") || strings.Contains(got, strings.Repeat("+x\n", 500)) {
-		t.Errorf("big.go not left out:\n%.300s", got)
-	}
-	if len(got) > 2000 {
-		t.Errorf("%d bytes, over the limit", len(got))
 	}
 }
 

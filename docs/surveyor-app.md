@@ -560,6 +560,31 @@ edge-case defects are should fix. Since core-agent requires every review
 thread to be resolved before merging, a should-fix thread still has to be
 answered; severity decides only whether surveyor requests changes.
 
+### Decision-model scores (shadow)
+
+With `SURVEYOR_DECIDE_MODEL` set (`gemini-decision-2`), every published
+review's findings, the verifier's refuted ones too, are scored by a
+decision model: the probability that each is real, a nit or a false
+alarm, and that it should block. The scores go into the review's record
+in the results bucket (`decision`, lined up with `result.findings` and
+`result.refuted`), and nothing acts on them. On the replay sets the model
+told real findings from nits far better than the finder's severity or the
+verifier's verdict ([replay
+results](./replay/2026-12-decision-model.md)); the shadow records test
+that on live findings, against how their threads end, before any score
+changes a finding's severity.
+
+Scoring runs in the background once the review is posted and its record
+written, outside the review workers, so it delays neither the check nor
+other reviews; it then rewrites the record with the scores, only if no
+newer review of the same head wrote it meanwhile (otherwise the scores are
+dropped). It costs about $0.01–0.03 a review (input only, $0.10 per
+million tokens), is bounded at 2 minutes, stops on shutdown, and a failure
+is recorded in the record and logged, never failing the review. The model is served by Vertex AI's Decisions
+API in the `global`, `us` and `eu` locations (`SURVEYOR_DECIDE_LOCATION`,
+default `global`), and needs only `roles/aiplatform.user`, which the
+runtime service account has.
+
 ## Re-reviews
 
 Reviewing every push in full was the main cost in the first two days of

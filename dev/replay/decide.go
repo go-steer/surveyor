@@ -22,8 +22,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -94,12 +92,6 @@ type DecideCase struct {
 	kase Case
 }
 
-// tooManyTokens matches the service's error for an input over the limit.
-var tooManyTokens = regexp.MustCompile(`exceeds the maximum number of tokens allowed .*input token count: (\d+)`)
-
-// Price of the decision model per input token (output is free).
-const decidePerToken = 0.10 / 1e6
-
 func cmdDecideAudit(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("decide-audit", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -109,7 +101,7 @@ func cmdDecideAudit(ctx context.Context, args []string, stdout, stderr io.Writer
 	project := fs.String("project", "go-steer-drydock", "GCP project for Vertex AI")
 	location := fs.String("location", "global", "Vertex AI location (global, us or eu)")
 	parallel := fs.Int("parallel", 4, "cases at once")
-	budget := fs.Int("budget", 230000, "input token budget per request; larger diffs drop files")
+	budget := fs.Int("budget", decide.DefaultBudget, "input token budget per request; larger diffs drop files")
 	only := fs.String("only", "", "comma-separated PR numbers to limit to")
 	reportOnly := fs.Bool("report", false, "only print the report from --out")
 	if err := fs.Parse(args); err != nil {
@@ -353,14 +345,6 @@ func contains(xs []string, s string) bool {
 	return false
 }
 
-// The judge's definitions (judge.go), so the model answers the question
-// the labels answer.
-var labelOptions = map[string]string{
-	"real":           "The failure the finding describes can actually happen in this code, and it matters: wrong behaviour, a crash, a race, a security hole, lost data, a broken contract, or a violation of a rule the repository states for itself. Also real when it names a genuine defect but gets a detail of the scenario slightly wrong.",
-	"nit":            "True, but minor: style, naming, wording, a missing comment, a test that could be tighter, a theoretical edge case with no realistic trigger. A careful maintainer would not hold the merge for it.",
-	"false_positive": "The failure cannot happen as described (the code already handles it, the premise about the code is wrong, the API behaves differently), or the finding misreads the change.",
-}
-
 var riskLevels = []string{
 	"Trivial: documentation, comments, formatting, renames, or a change to tests only.",
 	"Low: a small, local change whose behaviour is obvious from the diff.",
@@ -376,122 +360,35 @@ func decideCase(ctx context.Context, client *decide.Client, gh *source.Client, c
 	if err != nil {
 		return err
 	}
-	head := fmt.Sprintf("Pull request %s#%d: %s\n\n%s\n\n", c.Repo, c.PR, pr.Title, clip(pr.Body, 4000))
-
-	// ask sends head, the diff cut to fit and tail. Tokens per byte vary
-	// with the diff, so when the service counts more tokens than allowed,
-	// the diff is cut again in proportion.
-	ask := func(files map[string]bool, tail string, qs map[string]decide.Question) (*decide.Response, error) {
-		limit := budget*3 - len(head) - len(tail)
-		for try := 0; ; try++ {
-			diff, cut := fitDiff(pr.Diff, files, limit)
-			resp, err := client.Decide(ctx, head+"The change (unified diff):\n\n"+diff+tail, qs)
-			if m := tooManyTokens.FindStringSubmatch(fmt.Sprint(err)); m != nil && try < 2 {
-				got, _ := strconv.Atoi(m[1])
-				limit = int(float64(limit) * float64(budget) / float64(max(got, 1)) * 0.9)
-				continue
-			}
-			c.Truncated = c.Truncated || cut
-			return resp, err
-		}
-	}
+	header := decide.Header(c.Repo, c.PR, pr.Title, pr.Body)
 
 	// Routing: the diff alone, as a router sees it before any review.
-	resp, err := ask(nil, "", map[string]decide.Question{
+	resp, cut, err := client.AskAboutChange(ctx, header, pr.Diff, nil, "", map[string]decide.Question{
 		"risk": decide.Score("How likely is it that this change introduces a defect a careful reviewer should catch before merge? Judge the change itself.", riskLevels),
 		"deep": decide.Yes("Does this change need a deep review by the strongest reviewer: subtle concurrency, state, security, data-loss or cross-component behaviour where a defect would be easy to miss?",
 			"needs a deep review", "an ordinary review is enough"),
 		"bug": decide.Yes("Will a later change have to fix a defect that this change introduces?", "", ""),
-	})
+	}, budget)
 	if err != nil {
 		return fmt.Errorf("routing: %w", err)
 	}
 	c.InputTokens += resp.InputTokens
+	c.Truncated = c.Truncated || cut
 	c.Risk, c.RiskProbs = resp.Answers["risk"].Score, resp.Answers["risk"].Probabilities
 	c.PDeep, c.PBug = resp.Answers["deep"].Yes, resp.Answers["bug"].Yes
 
-	// Findings, in chunks under the question limit.
-	const perRequest = decide.MaxQuestions/2 - 10
-	for start := 0; start < len(c.Findings); start += perRequest {
-		end := min(start+perRequest, len(c.Findings))
-		var list strings.Builder
-		files := map[string]bool{}
-		qs := map[string]decide.Question{}
-		for i := start; i < end; i++ {
-			f := c.Findings[i].finding
-			files[f.File] = true
-			id := fmt.Sprintf("F%d", i+1)
-			fmt.Fprintf(&list, "[%s] %s:%d (%s; the reviewer called it %s)\n%s\nFailure scenario: %s\n\n",
-				id, f.File, f.Line, f.Category, f.Severity, strings.TrimSpace(f.Summary), strings.TrimSpace(f.FailureScenario))
-			qs[fmt.Sprintf("f%d_label", i+1)] = decide.Choice(
-				fmt.Sprintf("Judge review finding [%s] from the list in the input against the change: does the failure it describes happen, and does it matter?", id), labelOptions)
-			qs[fmt.Sprintf("f%d_block", i+1)] = decide.Yes(
-				fmt.Sprintf("Should finding [%s] block the merge until it is fixed? A careful maintainer holds a merge for a defect that can realistically cause wrong behaviour, a crash, lost data, a security hole or a broken contract; not for style, wording, tighter tests or theoretical edge cases.", id),
-				"block the merge", "don't block")
-		}
-		tail := "\nFindings that automated reviewers reported on this change:\n\n" + list.String()
-		resp, err := ask(files, tail, qs)
-		if err != nil {
-			return fmt.Errorf("findings %d-%d: %w", start+1, end, err)
-		}
-		c.InputTokens += resp.InputTokens
-		for i := start; i < end; i++ {
-			l := resp.Answers[fmt.Sprintf("f%d_label", i+1)]
-			c.Findings[i].PReal, c.Findings[i].PNit, c.Findings[i].PFalse = l.Probabilities["real"], l.Probabilities["nit"], l.Probabilities["false_positive"]
-			c.Findings[i].PBlock = resp.Answers[fmt.Sprintf("f%d_block", i+1)].Yes
-		}
+	fs := make([]review.Finding, len(c.Findings))
+	for i, f := range c.Findings {
+		fs[i] = f.finding
+	}
+	scores, tokens, cut, err := client.ScoreFindings(ctx, header, pr.Diff, fs, budget)
+	c.InputTokens += tokens
+	c.Truncated = c.Truncated || cut
+	if err != nil {
+		return err
+	}
+	for i, sc := range scores {
+		c.Findings[i].PReal, c.Findings[i].PNit, c.Findings[i].PFalse, c.Findings[i].PBlock = sc.PReal, sc.PNit, sc.PFalse, sc.PBlock
 	}
 	return nil
-}
-
-// fitDiff keeps a unified diff under limit bytes by dropping whole files:
-// files the findings name are kept first, then the smallest. A dropped
-// file leaves a one-line note.
-func fitDiff(diff string, keep map[string]bool, limit int) (string, bool) {
-	if len(diff) <= limit {
-		return diff, false
-	}
-	parts := strings.SplitAfter(diff, "\ndiff --git ")
-	type file struct {
-		text, name string
-		i          int
-	}
-	var fs []file
-	for i, p := range parts {
-		if i > 0 {
-			p = "diff --git " + p
-		}
-		p = strings.TrimSuffix(p, "diff --git ")
-		name := ""
-		if first, _, _ := strings.Cut(p, "\n"); strings.HasPrefix(first, "diff --git a/") {
-			name, _, _ = strings.Cut(strings.TrimPrefix(first, "diff --git a/"), " b/")
-		}
-		fs = append(fs, file{p, name, i})
-	}
-	sorted := append([]file(nil), fs...)
-	sort.SliceStable(sorted, func(a, b int) bool {
-		ka, kb := keep[sorted[a].name], keep[sorted[b].name]
-		if ka != kb {
-			return ka
-		}
-		return len(sorted[a].text) < len(sorted[b].text)
-	})
-	kept := map[int]bool{}
-	size := 0
-	for _, f := range sorted {
-		note := 80 + len(f.name)
-		if size+len(f.text) <= limit-note*len(fs) {
-			kept[f.i] = true
-			size += len(f.text)
-		}
-	}
-	var b strings.Builder
-	for _, f := range fs {
-		if kept[f.i] {
-			b.WriteString(f.text)
-		} else {
-			fmt.Fprintf(&b, "[diff of %s left out: %d lines]\n", f.name, strings.Count(f.text, "\n"))
-		}
-	}
-	return b.String(), true
 }

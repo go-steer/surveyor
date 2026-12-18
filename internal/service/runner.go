@@ -48,6 +48,14 @@ type Reviewer struct {
 	// dependencies; empty skips dependency download.
 	ModCache string
 	Store    *Store
+	// Scorer, when set with Background, scores every published review's
+	// findings with a decision model (ScorerModel) into the record, in
+	// shadow: nothing acts on the scores yet.
+	Scorer      Scorer
+	ScorerModel string
+	// Background runs work outside the review workers, with a context
+	// that shutdown cancels (Server.Go); false means it won't.
+	Background func(func(context.Context)) bool
 	// Authors, when non-empty, limits reviews to pull requests by these
 	// logins: a quiet start for shadow mode.
 	Authors map[string]bool
@@ -161,6 +169,9 @@ func (r *Reviewer) Run(ctx context.Context, j Job) (err error) {
 		r.syncApproval(ctx, log, g, j.Repo, j.Number, j.HeadSHA, false)
 	}
 	rec := Record{Repo: j.Repo, Number: j.Number, HeadSHA: j.HeadSHA, Author: j.Author, Mode: r.mode()}
+	// afterRecord, when set, runs once the record is written, with its
+	// generation (shadow scoring, which adds to it).
+	var afterRecord func(Record, int64)
 	defer func() {
 		// The job's context may be cancelled (a newer head); the final
 		// updates still need to land.
@@ -194,8 +205,12 @@ func (r *Reviewer) Run(ctx context.Context, j Job) (err error) {
 				r.syncApproval(fin, log, g, j.Repo, j.Number, j.HeadSHA, false)
 			}
 		}
-		if perr := r.Store.put(fin, rec); perr != nil {
+		gen, perr := r.Store.putRecord(fin, rec, 0)
+		if perr != nil {
 			log.Error("results upload failed", "err", perr)
+		}
+		if err == nil && perr == nil && gen != 0 && afterRecord != nil {
+			afterRecord(rec, gen)
 		}
 	}()
 
@@ -244,7 +259,13 @@ func (r *Reviewer) Run(ctx context.Context, j Job) (err error) {
 		return g.finishCheck(ctx, j.Repo, checkID, "neutral", noChangeSummary(m))
 	}
 	rec.Result, rec.Outcome = res, res.Outcome()
-	return r.publish(ctx, log, j, checkID, res, p.Diff, m)
+	if err := r.publish(ctx, log, j, checkID, res, p.Diff, m); err != nil {
+		return err
+	}
+	if r.Scorer != nil && r.Background != nil {
+		afterRecord = func(rec Record, gen int64) { r.scoreLater(log, rec, gen, p) }
+	}
+	return nil
 }
 
 // finishCheckReliably completes a check run, retrying a failed update

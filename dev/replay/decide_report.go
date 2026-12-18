@@ -19,6 +19,8 @@ import (
 	"io"
 	"math"
 	"sort"
+
+	"github.com/go-steer/surveyor/internal/decide"
 )
 
 // printDecide reports how well the decision model's answers separate what
@@ -40,7 +42,7 @@ func printDecide(w io.Writer, cases []DecideCase) {
 	}
 	p := func(f string, a ...any) { _, _ = fmt.Fprintf(w, f, a...) }
 	p("Decision model on %d judged cases (%d failed, %d with a diff cut to fit), %d findings; %d input tokens, $%.2f.\n\n",
-		len(ok), failed, truncated, findings, tokens, float64(tokens)*decidePerToken)
+		len(ok), failed, truncated, findings, tokens, float64(tokens)*decide.PricePerInputToken)
 
 	// Real versus nit: the pre-filter question.
 	var all []DecideFinding
