@@ -440,3 +440,17 @@ no-rules control. Results are in
   146, 114 of them the same, at 58% of the cost. Deep now uses Hydrogen.
 - **Rules:** they caught all five bugs they were written from, with no false
   alarms, but did little for the held-out bugs.
+
+## A decision model as finding scorer and router (2026-12-18)
+
+Gemini Decision 2 answers fixed questions with calibrated probabilities instead of
+text. `replay decide-audit` asked it about the 3,618 judged findings and 49 PRs of
+the replay sets. Results are in
+[`replay/2026-12-decision-model.md`](./replay/2026-12-decision-model.md).
+- **Real or nit:** AUROC 0.87, against 0.75 for the finder's severity and 0.54 for
+  the verifier's verdict. Below P(real) 0.2 it demotes 31% of nits for 1.3% of
+  real findings and 1 of 451 known-bug catches. That costs $0.45 for the whole set,
+  and a rerun gives identical answers.
+- **Routing:** its risk score is no better than lines changed (AUROC 0.78 against
+  0.84 for PRs that introduced a known bug).
+- **Next:** record its scores on live findings in shadow mode before acting on them.
