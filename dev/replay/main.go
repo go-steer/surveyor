@@ -22,6 +22,7 @@
 //	replay judge  --dir D
 //	replay report --dir D > D/report.md
 //	replay verify-audit --dirs D1,D2 --out audit.json
+//	replay decide-audit --dirs D1,D2 --out decide.json [--report]
 //	replay harvest collect --repo go-steer/core-agent --since 2026-11-01 --out H
 //	replay harvest propose --dirs H [--replay-dirs D] --out C
 //
@@ -35,7 +36,12 @@
 // findings about the same defect, and matches them to D/known-bugs.json:
 // defects a later PR fixed. report prints the comparison. verify-audit
 // runs surveyor's verifier on findings the judge has labelled, to see
-// whether it refutes the false alarms and keeps the real ones. harvest
+// whether it refutes the false alarms and keeps the real ones.
+// decide-audit asks a decision model (gemini-decision-2: calibrated
+// probabilities, no text) whether each judged finding is real, a nit or a
+// false alarm and should block, and how risky each PR's diff is, and
+// scores its answers against the judge's labels and known bugs next to
+// the finder's severity, the verifier's verdict and the PR's size. harvest
 // turns findings people acted on into candidate review rules
 // (harvest.go).
 //
@@ -75,7 +81,7 @@ func main() {
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		_, _ = fmt.Fprintln(stderr, "usage: replay select|run|extract|judge|report|verify-audit|harvest --dir DIR [flags]")
+		_, _ = fmt.Fprintln(stderr, "usage: replay select|run|extract|judge|report|verify-audit|decide-audit|harvest --dir DIR [flags]")
 		return 2
 	}
 	var err error
@@ -90,6 +96,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		err = cmdJudge(ctx, args[1:], stderr)
 	case "verify-audit":
 		err = cmdVerifyAudit(ctx, args[1:], stdout, stderr)
+	case "decide-audit":
+		err = cmdDecideAudit(ctx, args[1:], stdout, stderr)
 	case "report":
 		err = cmdReport(args[1:], stdout, stderr)
 	case "harvest":

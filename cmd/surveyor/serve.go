@@ -28,6 +28,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-steer/surveyor/internal/decide"
 	"github.com/go-steer/surveyor/internal/ghapp"
 	"github.com/go-steer/surveyor/internal/gsecret"
 	"github.com/go-steer/surveyor/internal/review"
@@ -64,6 +65,8 @@ func serve(ctx context.Context, args []string, stderr io.Writer) int {
 	mode := fs.String("mode", envOr("SURVEYOR_MODE", service.ModeShadow), "shadow (the check reports, never blocks) or enforce (the check fails while a blocking finding's thread is open)")
 	approve := fs.String("approve-repos", os.Getenv("SURVEYOR_APPROVE_REPOS"), "comma-separated owner/name repositories where surveyor approves a pull request whose check passed (enforce mode only; empty: it never approves)")
 	modCache := fs.String("modcache", envOr("SURVEYOR_MODCACHE", ""), "writable Go module cache for dependency source (empty: none)")
+	decideModel := fs.String("decide-model", os.Getenv("SURVEYOR_DECIDE_MODEL"), "decision model that scores each review's findings into its record, in shadow (e.g. gemini-decision-2; empty: none)")
+	decideLocation := fs.String("decide-location", envOr("SURVEYOR_DECIDE_LOCATION", "global"), "Vertex AI location of the decision model (global, us or eu)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -121,6 +124,9 @@ func serve(ctx context.Context, args []string, stderr io.Writer) int {
 	if *mode == service.ModeEnforce && *appSlug == "" {
 		return fail(stderr, fmt.Errorf("--mode enforce needs --app-slug to find surveyor's threads"))
 	}
+	if *decideModel != "" && *bucket == "" {
+		return fail(stderr, fmt.Errorf("--decide-model needs --results-bucket: its scores go only into the review records"))
+	}
 	rv := &service.Reviewer{
 		App:   &ghapp.Client{AppID: *appID, Key: key},
 		Lanes: lanes, Verifier: verifier,
@@ -135,11 +141,16 @@ func serve(ctx context.Context, args []string, stderr io.Writer) int {
 
 		ApproveRepos: approveRepos,
 	}
+	if *decideModel != "" {
+		rv.Scorer = &decide.Client{Project: *project, Location: *decideLocation, Model: *decideModel}
+		rv.ScorerModel = *decideModel
+	}
 	if rv.FinalMinLines = *finalMin; *finalMin <= 0 {
 		rv.FinalMinLines = -1 // always; 0 would mean the default
 	}
 	srv := &service.Server{WebhookSecret: []byte(strings.TrimSpace(string(hook))), Run: rv.Run, Record: rv.Store.PutActivity,
 		Regate: rv.Regate, Workers: *workers, Settle: *settle, ReviewTimeout: *reviewTimeout, Log: log}
+	rv.Background = srv.Go
 	hs := &http.Server{Addr: *addr, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout: time.Minute, WriteTimeout: time.Minute, IdleTimeout: 2 * time.Minute,
 		BaseContext: func(net.Listener) context.Context { return ctx }}
