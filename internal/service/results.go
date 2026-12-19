@@ -37,6 +37,9 @@ import (
 // Record is what the results history keeps per review: enough to compare
 // shadow-mode findings with what happened to the pull request later.
 type Record struct {
+	// App is the name of the App the review ran under, when the service
+	// serves several.
+	App     string         `json:"app,omitempty"`
 	Repo    string         `json:"repo"`
 	Number  int            `json:"number"`
 	HeadSHA string         `json:"head_sha"`

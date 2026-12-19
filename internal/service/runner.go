@@ -37,6 +37,12 @@ import (
 // engine and publishes in shadow mode.
 type Reviewer struct {
 	App *ghapp.Client
+	// Name is the App's name in the Apps config (HookApp.Name), recorded
+	// with each review; empty with a single unnamed App.
+	Name string
+	// Owner, when set, is the only account whose repositories this App
+	// reviews: anything else is refused, and the reconciler skips it.
+	Owner string
 	// Finder and Verifier are opened models; Options carries everything
 	// else (style, levels, pricing).
 	Finder, Verifier adkmodel.LLM
@@ -138,6 +144,9 @@ func (r *Reviewer) Run(ctx context.Context, j Job) (err error) {
 	if log == nil {
 		log = slog.Default()
 	}
+	if r.Owner != "" && !ownedBy(j.Repo, r.Owner) {
+		return fmt.Errorf("%s is outside %s, the App's owner", j.Repo, r.Owner)
+	}
 	g, err := r.client(ctx, j.InstallationID)
 	if err != nil {
 		return err
@@ -168,7 +177,7 @@ func (r *Reviewer) Run(ctx context.Context, j Job) (err error) {
 		// from before a re-run.
 		r.syncApproval(ctx, log, g, j.Repo, j.Number, j.HeadSHA, false)
 	}
-	rec := Record{Repo: j.Repo, Number: j.Number, HeadSHA: j.HeadSHA, Author: j.Author, Mode: r.mode()}
+	rec := Record{App: r.Name, Repo: j.Repo, Number: j.Number, HeadSHA: j.HeadSHA, Author: j.Author, Mode: r.mode()}
 	// afterRecord, when set, runs once the record is written, with its
 	// generation (shadow scoring, which adds to it).
 	var afterRecord func(Record, int64)

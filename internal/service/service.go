@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package service is `surveyor serve`: it receives GitHub webhooks for the
-// go-steer-surveyor App, reviews each pull request head with the engine,
+// Package service is `surveyor serve`: it receives GitHub webhooks for one
+// or more GitHub Apps (one per organisation, apps.go), reviews each pull
+// request head with the engine,
 // and in shadow mode posts a comment-only review and a neutral `surveyor`
 // check (docs/surveyor-app.md). Approval and the blocking check belong to
 // the approver, a separate process (docs/DESIGN.md).
@@ -46,8 +47,29 @@ var (
 	errStale = errors.New("an older head than the one already in review")
 )
 
+// HookApp is one GitHub App whose webhooks the server receives, on
+// POST /webhook/<Name> (and POST /webhook when Legacy).
+type HookApp struct {
+	// Name is the App's name in the Apps config; jobs and activity carry
+	// it, so they reach that App's reviewer.
+	Name string
+	// AppID, when set, must match a delivery's
+	// X-GitHub-Hook-Installation-Target-ID header.
+	AppID string
+	// Owner, when set, is the only account whose repositories the App
+	// reviews; deliveries for other repositories are refused.
+	Owner string
+	// Secret verifies the App's deliveries, and no other App's.
+	Secret []byte
+	// Legacy also serves the App on POST /webhook.
+	Legacy bool
+}
+
 // Server receives webhooks and runs reviews in the background.
 type Server struct {
+	// Apps are the GitHub Apps served, each on its own path. With none,
+	// WebhookSecret serves one unnamed App on POST /webhook.
+	Apps          []HookApp
 	WebhookSecret []byte
 	Run           Runner
 	// Record, when set, keeps review, comment and thread activity for
@@ -71,7 +93,7 @@ type Server struct {
 	Log         *slog.Logger
 
 	once    sync.Once
-	sem     chan struct{}
+	slots   *slots
 	mu      sync.Mutex
 	running map[string]running
 	// latest is the newest UpdatedAt taken per pull request.
@@ -89,7 +111,7 @@ func (s *Server) init() {
 		if n <= 0 {
 			n = 2
 		}
-		s.sem = make(chan struct{}, n)
+		s.slots = newSlots(n)
 		s.running = map[string]running{}
 		s.latest = map[string]time.Time{}
 		if s.Log == nil {
@@ -99,16 +121,28 @@ func (s *Server) init() {
 	})
 }
 
-// Handler serves /webhook and /healthz.
+// Handler serves /healthz and each App's webhook path.
 func (s *Server) Handler() http.Handler {
 	s.init()
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "ok\n") })
-	mux.HandleFunc("POST /webhook", s.webhook)
+	apps := s.Apps
+	if len(apps) == 0 {
+		apps = []HookApp{{Secret: s.WebhookSecret, Legacy: true}}
+	}
+	for _, a := range apps {
+		h := func(w http.ResponseWriter, r *http.Request) { s.webhook(w, r, a) }
+		if a.Name != "" {
+			mux.HandleFunc("POST /webhook/"+a.Name, h)
+		}
+		if a.Legacy {
+			mux.HandleFunc("POST /webhook", h)
+		}
+	}
 	return mux
 }
 
-func (s *Server) webhook(w http.ResponseWriter, r *http.Request) {
+func (s *Server) webhook(w http.ResponseWriter, r *http.Request, app HookApp) {
 	// The body is read before the signature can be checked: bound the
 	// time as well as the size, so an unsigned slow body can't hold the
 	// connection. (Unsupported only under test recorders.)
@@ -124,15 +158,31 @@ func (s *Server) webhook(w http.ResponseWriter, r *http.Request) {
 	}
 	event := r.Header.Get("X-GitHub-Event")
 	log := s.Log.With("event", event, "delivery", r.Header.Get("X-GitHub-Delivery"))
-	if !verifySignature(s.WebhookSecret, body, r.Header.Get("X-Hub-Signature-256")) {
+	if app.Name != "" {
+		log = log.With("app", app.Name)
+	}
+	if !verifySignature(app.Secret, body, r.Header.Get("X-Hub-Signature-256")) {
 		log.Warn("webhook rejected: bad signature")
 		http.Error(w, "bad signature", http.StatusUnauthorized)
+		return
+	}
+	// A valid signature proves the sender knows this App's secret; these
+	// also make sure the delivery is for this App and its organisation.
+	if target := r.Header.Get("X-GitHub-Hook-Installation-Target-ID"); app.AppID != "" && target != app.AppID {
+		log.Warn("webhook rejected: for another App", "target", target)
+		http.Error(w, "wrong App", http.StatusForbidden)
+		return
+	}
+	if repo := deliveryRepo(body); app.Owner != "" && repo != "" && !ownedBy(repo, app.Owner) {
+		log.Warn("webhook rejected: repository outside the App's owner", "repo", repo, "owner", app.Owner)
+		http.Error(w, "wrong owner", http.StatusForbidden)
 		return
 	}
 	if a, err := parseActivity(event, body, time.Now()); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	} else if a != nil {
+		a.App = app.Name
 		if s.Record != nil || s.Regate != nil {
 			// Shutdown drains activity uploads and re-evaluations (they
 			// are short) rather than cancelling them.
@@ -169,6 +219,7 @@ func (s *Server) webhook(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
+	job.App = app.Name
 	switch err := s.enqueue(*job); {
 	case errors.Is(err, errStale):
 		log.Info("webhook ignored: older than the head in review", "repo", job.Repo, "pr", job.Number, "head", short(job.HeadSHA))
@@ -272,16 +323,17 @@ func (s *Server) submit(j Job, ifIdle bool) error {
 				return
 			}
 		}
-		select {
-		case s.sem <- struct{}{}:
-		case <-ctx.Done():
+		if s.slots.acquire(ctx, j.App) != nil {
 			return
 		}
-		defer func() { <-s.sem }()
+		defer s.slots.release()
 		if ctx.Err() != nil {
 			return
 		}
 		log := s.Log.With("repo", j.Repo, "pr", j.Number, "head", short(j.HeadSHA))
+		if j.App != "" {
+			log = log.With("app", j.App)
+		}
 		log.Info("review started")
 		timeout := s.reviewTimeout()
 		ctx, stop := context.WithTimeoutCause(ctx, timeout, errTimedOut)

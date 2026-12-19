@@ -122,6 +122,10 @@ func (rc *Reconciler) Pass(ctx context.Context) (int, error) {
 			if ctx.Err() != nil {
 				return queued, ctx.Err()
 			}
+			if o := rc.Reviewer.Owner; o != "" && !ownedBy(repo, o) {
+				rc.log().Warn("reconcile skipped a repository outside the App's owner", "repo", repo, "owner", o, "installation", inst)
+				continue
+			}
 			prs, err := g.openPRs(ctx, repo)
 			if err != nil {
 				errs = append(errs, fmt.Errorf("%s: listing pull requests: %w", repo, err))
@@ -178,7 +182,7 @@ func (rc *Reconciler) reconcilePR(ctx context.Context, g *gh, inst int64, repo s
 			}
 		}
 	}
-	j := Job{InstallationID: inst, Repo: repo, Number: pr.Number, HeadSHA: pr.Head.SHA,
+	j := Job{App: rc.Reviewer.Name, InstallationID: inst, Repo: repo, Number: pr.Number, HeadSHA: pr.Head.SHA,
 		Author: pr.User.Login, UpdatedAt: pr.UpdatedAt}
 	why := rc.needsReview(runs)
 	if why == "" && finalOK && rc.quietAfterIncremental(runs) && rc.claimFinal(repo, pr.Number, pr.Head.SHA) {

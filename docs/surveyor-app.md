@@ -752,3 +752,70 @@ openssl rand -hex 32 | tr -d '\n' | gcloud secrets versions add surveyor-webhook
   --project go-steer-drydock --data-file=-
 kubectl -n surveyor rollout restart deploy/surveyor
 ```
+
+## More than one organisation
+
+One deployment can serve several organisations, each with its own
+**private** App ("Only on this account"), so GitHub itself keeps every
+App inside its organisation (#46). `serve --apps <file>`
+(`SURVEYOR_APPS`) lists the Apps; without it, the single-App flags above
+describe one App on `POST /webhook`, as before.
+
+```yaml
+apps:
+  - name: go-steer            # webhook path /webhook/go-steer; shown in logs and records
+    owner: go-steer           # the only account whose repositories it reviews
+    app_id: 5971919
+    slug: go-steer-surveyor   # the App's bot login without [bot]
+    key_secret: projects/go-steer-drydock/secrets/surveyor-app-key
+    webhook_secret: projects/go-steer-drydock/secrets/surveyor-webhook-secret
+    mode: enforce             # shadow (the default) or enforce
+    approve_repos: [go-steer/surveyor, go-steer/core-agent]
+    authors: []               # empty: every author
+    legacy_path: true         # also serve POST /webhook, the URL set up before --apps
+```
+
+Every field is required except `mode`, `approve_repos`, `authors` and
+`legacy_path`. Each App has its own key, webhook secret, bot login, mode,
+approval repositories and authors. The models, lanes, workers, results bucket and
+decision model are shared. `serve` refuses to start on a malformed entry,
+a name, owner or App ID used twice, an approval repository outside the
+App's owner, or a leftover single-App flag or environment variable
+(`--app-id`, `--mode`, `SURVEYOR_APPROVE_REPOS`, ...), which would
+otherwise be ignored.
+
+**What keeps the organisations apart:**
+- A delivery is verified only with the secret of the App whose path it
+  came to, and refused unless GitHub's
+  `X-GitHub-Hook-Installation-Target-ID` header names that App and the
+  repository belongs to its owner. The single App the flags describe is
+  checked against its App ID too.
+- Jobs, activity and records carry the App's name, and each runs under its
+  App's installation tokens; a review of a repository outside the App's
+  owner is refused.
+- Each App's reconciler walks only its own installations and skips any
+  repository outside its owner.
+- When every worker is busy, waiting reviews are served round-robin by
+  App, so a burst in one organisation can't starve another.
+- Organisation rules stay per owner: `<owner>/.github/surveyor.yaml`
+  applies to that owner's repositories only.
+
+**Adding an organisation** (no code change):
+1. Create the App in the organisation as in step 1, with the same
+   permissions and events, "Only on this account", and the webhook URL
+   `https://<host>/webhook/<name>` with a fresh secret.
+2. Store its private key and webhook secret in Secret Manager as
+   `surveyor-<name>-app-key` and `surveyor-<name>-webhook-secret` (step 3),
+   and give the runtime service account `roles/secretmanager.secretAccessor`
+   on both.
+3. Add its entry to the Apps file, leaving `mode` unset (shadow), and
+   restart the service when no review is running: the file is read at
+   start (reloading it live is #47).
+4. Install the App on the chosen repositories, plus the organisation's
+   `.github` repository if it has organisation rules.
+5. After a trial, set `mode: enforce`, require the `surveyor` check from
+   this App in the organisation's ruleset, and list any repositories to
+   approve under `approve_repos`.
+
+**Removing one:** uninstall or delete the App, remove its entry, restart,
+and delete its two secrets.

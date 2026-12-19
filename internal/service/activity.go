@@ -42,6 +42,9 @@ type Activity struct {
 	CommitID  string    `json:"commit_id,omitempty"`
 	Body      string    `json:"body,omitempty"` // truncated
 	At        time.Time `json:"at"`
+	// App is the name of the App the event came through, when the
+	// service serves several.
+	App string `json:"app,omitempty"`
 	// InstallationID is the App installation the event came through, for
 	// acting on it (enforce mode); not recorded.
 	InstallationID int64 `json:"-"`
