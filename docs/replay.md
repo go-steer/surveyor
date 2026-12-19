@@ -454,3 +454,14 @@ the replay sets. Results are in
 - **Routing:** its risk score is no better than lines changed (AUROC 0.78 against
   0.84 for PRs that introduced a known bug).
 - **Next:** record its scores on live findings in shadow mode before acting on them.
+
+## Gemini Helium on the deep lane (2026-12-19)
+
+Gemini Helium, Hydrogen's successor at the same price, as deep's second finder.
+Results are in
+[`replay/2026-12-core-agent-helium.md`](./replay/2026-12-core-agent-helium.md).
+- **Recall:** 22 known bugs and 131 defects, against Hydrogen's 24 and 137,
+  inside run-to-run noise.
+- **Cost:** about $1 per review on top of Opus, against Hydrogen's $4.
+- **Nits:** 30% more, so 47% of its findings are real against 55%.
+- **Decision:** deep stays on Hydrogen.
