@@ -16,6 +16,7 @@ package main
 
 import (
 	"context"
+	"crypto/rsa"
 	"errors"
 	"flag"
 	"fmt"
@@ -67,26 +68,71 @@ func serve(ctx context.Context, args []string, stderr io.Writer) int {
 	modCache := fs.String("modcache", envOr("SURVEYOR_MODCACHE", ""), "writable Go module cache for dependency source (empty: none)")
 	decideModel := fs.String("decide-model", os.Getenv("SURVEYOR_DECIDE_MODEL"), "decision model that scores each review's findings into its record, in shadow (e.g. gemini-decision-2; empty: none)")
 	decideLocation := fs.String("decide-location", envOr("SURVEYOR_DECIDE_LOCATION", "global"), "Vertex AI location of the decision model (global, us or eu)")
+	appsFile := fs.String("apps", os.Getenv("SURVEYOR_APPS"), "YAML file of the GitHub Apps to serve, one private App per organisation, in place of --app-id, --key-secret, --webhook-secret, --app-slug, --mode, --approve-repos and --authors")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	log := slog.New(slog.NewJSONHandler(stderr, nil))
-	if *appID == "" || *keySecret == "" || *hookSecret == "" {
-		_, _ = fmt.Fprintln(stderr, "surveyor serve: --app-id, --key-secret and --webhook-secret are required")
-		return 2
+	var apps []appConfig
+	if *appsFile != "" {
+		// Each App's settings come from the file; a leftover single-App
+		// setting would be silently ignored, so it is an error.
+		var stray []string
+		fs.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "app-id", "key-secret", "webhook-secret", "app-slug", "mode", "approve-repos", "authors":
+				stray = append(stray, "--"+f.Name)
+			}
+		})
+		for _, env := range []string{"SURVEYOR_APP_ID", "SURVEYOR_APP_KEY_SECRET", "SURVEYOR_WEBHOOK_SECRET", "SURVEYOR_APP_SLUG", "SURVEYOR_MODE", "SURVEYOR_APPROVE_REPOS", "SURVEYOR_AUTHORS"} {
+			if os.Getenv(env) != "" {
+				stray = append(stray, env)
+			}
+		}
+		if len(stray) > 0 {
+			return fail(stderr, fmt.Errorf("--apps sets every App's settings; remove %s", strings.Join(stray, ", ")))
+		}
+		data, err := os.ReadFile(*appsFile)
+		if err != nil {
+			return fail(stderr, err)
+		}
+		if apps, err = parseApps(data); err != nil {
+			return fail(stderr, err)
+		}
+	} else {
+		if *appID == "" || *keySecret == "" || *hookSecret == "" {
+			_, _ = fmt.Fprintln(stderr, "surveyor serve: --apps, or --app-id, --key-secret and --webhook-secret, are required")
+			return 2
+		}
+		one := appConfig{AppID: *appID, Slug: *appSlug, KeySecret: *keySecret, WebhookSecret: *hookSecret, Mode: *mode,
+			ApproveRepos: splitList(*approve), Authors: splitList(*authors), LegacyPath: true}
+		if err := one.check(); err != nil {
+			return fail(stderr, err)
+		}
+		apps = []appConfig{one}
+	}
+	if *decideModel != "" && *bucket == "" {
+		return fail(stderr, fmt.Errorf("--decide-model needs --results-bucket: its scores go only into the review records"))
 	}
 	secrets := &gsecret.Client{}
-	pemBytes, err := secrets.Access(ctx, *keySecret)
-	if err != nil {
-		return fail(stderr, err)
+	type appSecrets struct {
+		key  *rsa.PrivateKey
+		hook []byte
 	}
-	key, err := ghapp.ParsePrivateKey(pemBytes)
-	if err != nil {
-		return fail(stderr, err)
-	}
-	hook, err := secrets.Access(ctx, *hookSecret)
-	if err != nil {
-		return fail(stderr, err)
+	keys := make([]appSecrets, len(apps))
+	for i, a := range apps {
+		pemBytes, err := secrets.Access(ctx, a.KeySecret)
+		if err != nil {
+			return fail(stderr, fmt.Errorf("%s: %w", a.label(), err))
+		}
+		if keys[i].key, err = ghapp.ParsePrivateKey(pemBytes); err != nil {
+			return fail(stderr, fmt.Errorf("%s: %w", a.label(), err))
+		}
+		hook, err := secrets.Access(ctx, a.WebhookSecret)
+		if err != nil {
+			return fail(stderr, fmt.Errorf("%s: %w", a.label(), err))
+		}
+		keys[i].hook = []byte(strings.TrimSpace(string(hook)))
 	}
 	models, err := vertex.Open(*project, *region)
 	if err != nil {
@@ -100,67 +146,72 @@ func serve(ctx context.Context, args []string, stderr io.Writer) int {
 	if err != nil {
 		return fail(stderr, err)
 	}
-	allowed := map[string]bool{}
-	for _, a := range strings.Split(*authors, ",") {
-		if a = strings.ToLower(strings.TrimSpace(a)); a != "" {
-			allowed[a] = true
-		}
-	}
-	if *mode != service.ModeShadow && *mode != service.ModeEnforce {
-		return fail(stderr, fmt.Errorf("--mode %q: want %s or %s", *mode, service.ModeShadow, service.ModeEnforce))
-	}
-	approveRepos := map[string]bool{}
-	for _, r := range strings.Split(*approve, ",") {
-		if r = strings.TrimSpace(r); r != "" {
-			if strings.Count(r, "/") != 1 || strings.HasPrefix(r, "/") || strings.HasSuffix(r, "/") {
-				return fail(stderr, fmt.Errorf("--approve-repos: %q is not owner/name", r))
-			}
-			approveRepos[strings.ToLower(r)] = true
-		}
-	}
-	if len(approveRepos) > 0 && *mode != service.ModeEnforce {
-		return fail(stderr, fmt.Errorf("--approve-repos needs --mode enforce: approval follows the enforce-mode check"))
-	}
-	if *mode == service.ModeEnforce && *appSlug == "" {
-		return fail(stderr, fmt.Errorf("--mode enforce needs --app-slug to find surveyor's threads"))
-	}
-	if *decideModel != "" && *bucket == "" {
-		return fail(stderr, fmt.Errorf("--decide-model needs --results-bucket: its scores go only into the review records"))
-	}
-	rv := &service.Reviewer{
-		App:   &ghapp.Client{AppID: *appID, Key: key},
-		Lanes: lanes, Verifier: verifier,
-		Options: review.Options{FinderLevel: "high", VerifierLevel: "medium",
-			Pricing: models.Pricing, Backends: models.Backends()},
-		ModCache: *modCache,
-		Store:    service.NewStore(*bucket),
-		Authors:  allowed,
-		AppSlug:  *appSlug,
-		Mode:     *mode,
-		Log:      log,
-
-		ApproveRepos: approveRepos,
-	}
+	store := service.NewStore(*bucket)
+	var scorer service.Scorer
 	if *decideModel != "" {
-		rv.Scorer = &decide.Client{Project: *project, Location: *decideLocation, Model: *decideModel}
-		rv.ScorerModel = *decideModel
+		scorer = &decide.Client{Project: *project, Location: *decideLocation, Model: *decideModel}
 	}
-	if rv.FinalMinLines = *finalMin; *finalMin <= 0 {
-		rv.FinalMinLines = -1 // always; 0 would mean the default
+	finalMinLines := *finalMin
+	if finalMinLines <= 0 {
+		finalMinLines = -1 // always; 0 would mean the default
 	}
-	srv := &service.Server{WebhookSecret: []byte(strings.TrimSpace(string(hook))), Run: rv.Run, Record: rv.Store.PutActivity,
-		Regate: rv.Regate, Workers: *workers, Settle: *settle, ReviewTimeout: *reviewTimeout, Log: log}
-	rv.Background = srv.Go
+	reviewers := service.Apps{}
+	var hooks []service.HookApp
+	for i, a := range apps {
+		alog := log
+		if a.Name != "" {
+			alog = log.With("app", a.Name)
+		}
+		rv := &service.Reviewer{
+			App:   &ghapp.Client{AppID: a.AppID, Key: keys[i].key},
+			Name:  a.Name,
+			Owner: a.Owner,
+			Lanes: lanes, Verifier: verifier,
+			Options: review.Options{FinderLevel: "high", VerifierLevel: "medium",
+				Pricing: models.Pricing, Backends: models.Backends()},
+			ModCache:      *modCache,
+			Store:         store,
+			Authors:       set(a.Authors),
+			AppSlug:       a.Slug,
+			Mode:          a.Mode,
+			Log:           alog,
+			FinalMinLines: finalMinLines,
+			ApproveRepos:  set(a.ApproveRepos),
+		}
+		if scorer != nil {
+			rv.Scorer, rv.ScorerModel = scorer, *decideModel
+		}
+		reviewers[a.Name] = rv
+		hooks = append(hooks, service.HookApp{Name: a.Name, AppID: a.AppID, Owner: a.Owner, Secret: keys[i].hook, Legacy: a.LegacyPath})
+	}
+	srv := &service.Server{Apps: hooks, Run: reviewers.Run, Record: store.PutActivity,
+		Regate: reviewers.Regate, Workers: *workers, Settle: *settle, ReviewTimeout: *reviewTimeout, Log: log}
+	for _, rv := range reviewers {
+		rv.Background = srv.Go
+	}
 	hs := &http.Server{Addr: *addr, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout: time.Minute, WriteTimeout: time.Minute, IdleTimeout: 2 * time.Minute,
 		BaseContext: func(net.Listener) context.Context { return ctx }}
-	log.Info("surveyor serve listening", "addr", *addr, "app_id", *appID, "mode", *mode, "approve_repos", *approve, "lanes", *lanesSpec, "verify_model", *verifyModel, "authors", *authors,
-		"app_slug", *appSlug, "settle", settle.String(), "quiet_after", quiet.String())
+	log.Info("surveyor serve listening", "addr", *addr, "apps", len(apps), "lanes", *lanesSpec, "verify_model", *verifyModel,
+		"settle", settle.String(), "quiet_after", quiet.String())
+	for _, a := range apps {
+		path := "/webhook/" + a.Name
+		if a.Name == "" {
+			path = "/webhook"
+		} else if a.LegacyPath {
+			path += " and /webhook"
+		}
+		log.Info("serving App", "app", a.Name, "owner", a.Owner, "app_id", a.AppID, "app_slug", a.Slug, "mode", a.Mode,
+			"approve_repos", strings.Join(a.ApproveRepos, ","), "authors", strings.Join(a.Authors, ","), "webhook", path)
+	}
 	served := make(chan error, 1)
 	go func() { served <- hs.ListenAndServe() }()
 	// The reconciler queues reviews for heads a missed webhook or a restart
 	// left without a surveyor check; it stops with ctx.
-	go (&service.Reconciler{Reviewer: rv, Server: srv, QuietAfter: *quiet, Log: log}).Run(ctx)
+	// One per App, each over its own installations.
+	for _, rv := range reviewers {
+		go (&service.Reconciler{Reviewer: rv, Server: srv, QuietAfter: *quiet, Log: rv.Log}).Run(ctx)
+	}
 	select {
 	case err := <-served:
 		return fail(stderr, err)

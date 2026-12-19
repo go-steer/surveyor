@@ -45,6 +45,9 @@ func verifySignature(secret, body []byte, header string) bool {
 
 // Job is one review to run: a pull request at one head commit.
 type Job struct {
+	// App is the name of the App the job came through (HookApp.Name);
+	// empty with a single unnamed App.
+	App            string
 	InstallationID int64
 	Repo           string // owner/name
 	Number         int
@@ -65,6 +68,27 @@ type Job struct {
 // Key identifies the pull request; a newer job for the same key replaces
 // an older one.
 func (j Job) Key() string { return fmt.Sprintf("%s#%d", j.Repo, j.Number) }
+
+// deliveryRepo is the repository (owner/name) a delivery is about, or ""
+// when it names none.
+func deliveryRepo(body []byte) string {
+	var p struct {
+		Repository struct {
+			FullName string `json:"full_name"`
+		} `json:"repository"`
+	}
+	if json.Unmarshal(body, &p) != nil {
+		return ""
+	}
+	return p.Repository.FullName
+}
+
+// ownedBy reports whether repo (owner/name) belongs to owner, ignoring
+// case as GitHub does.
+func ownedBy(repo, owner string) bool {
+	o, _, ok := strings.Cut(repo, "/")
+	return ok && strings.EqualFold(o, owner)
+}
 
 type prEvent struct {
 	Action string `json:"action"`
