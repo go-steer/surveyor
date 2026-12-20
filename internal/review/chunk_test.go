@@ -156,3 +156,34 @@ func TestChangedFilesListsEveryFile(t *testing.T) {
 		t.Errorf("changedFiles = %q", got)
 	}
 }
+
+func TestCollapseDeletions(t *testing.T) {
+	kept := "diff --git a/a.go b/a.go\nindex 1..2 100644\n--- a/a.go\n+++ b/a.go\n@@ -1,2 +1,2 @@\n-old\n+new\n ctx\n"
+	gone := "diff --git a/old/x.go b/old/x.go\ndeleted file mode 100644\nindex 3..0\n--- a/old/x.go\n+++ /dev/null\n@@ -1,3 +0,0 @@\n-one\n-two\n--- three\n"
+	bin := "diff --git a/b.png b/b.png\ndeleted file mode 100644\nindex 4..0\nBinary files a/b.png and /dev/null differ\n"
+	got := collapseDeletions("preamble\n" + kept + gone + bin)
+	want := "preamble\n" + kept +
+		"diff --git a/old/x.go b/old/x.go\ndeleted file mode 100644\nindex 3..0\n--- a/old/x.go\n+++ /dev/null\n[deleted file: 3 lines removed, not shown]\n" + bin
+	if got != want {
+		t.Errorf("collapseDeletions =\n%s\nwant\n%s", got, want)
+	}
+}
+
+// TestChunkCollapsesDeletions: a diff over the prompt cap mostly from
+// deleted files is collapsed, and then fits in one part.
+func TestChunkCollapsesDeletions(t *testing.T) {
+	kept := "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1 +1 @@\n-old\n+new\n"
+	var b strings.Builder
+	b.WriteString(kept)
+	for i := range 50 {
+		fmt.Fprintf(&b, "diff --git a/d%d.go b/d%d.go\ndeleted file mode 100644\n--- a/d%d.go\n+++ /dev/null\n@@ -1,40 +0,0 @@\n%s", i, i, i, strings.Repeat("-a removed line of code\n", 40))
+	}
+	parts := chunk(b.String(), 10_000, 5_000)
+	if len(parts) != 1 || !strings.HasPrefix(parts[0].Diff, kept) || strings.Count(parts[0].Diff, "[deleted file: 40 lines removed, not shown]") != 50 {
+		t.Errorf("chunk = %d parts, first %q", len(parts), parts[0].Diff[:min(200, len(parts[0].Diff))])
+	}
+	// Within the cap nothing is collapsed.
+	if small := kept + "diff --git a/d.go b/d.go\ndeleted file mode 100644\n--- a/d.go\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n"; chunk(small, 10_000, 5_000)[0].Diff != small {
+		t.Error("a diff within the cap was changed")
+	}
+}
