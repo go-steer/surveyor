@@ -47,8 +47,22 @@ kubectl -n surveyor rollout status deployment/surveyor --timeout=10m
 ```
 
 The certificate takes 15 to 60 minutes to provision. Then
-`https://$HOSTNAME/healthz` answers `ok`, and `https://$HOSTNAME/webhook` is
-the App's webhook URL (docs/surveyor-app.md step 6).
+`https://$HOSTNAME/healthz` answers `ok`. `https://$HOSTNAME/webhook` is the
+go-steer App's webhook URL (docs/surveyor-app.md step 6), and
+`https://$HOSTNAME/webhook/<name>` that of any other App.
+
+**Changing the Apps.** The Apps surveyor serves, with each one's mode,
+approval repositories and authors, are in the `surveyor-apps` ConfigMap in
+`deploy/surveyor.yaml` (docs/surveyor-app.md, "More than one
+organisation"). surveyor reads it at start, and applying a changed
+ConfigMap does not restart the pod, so restart it after the apply, when
+no review is running:
+
+```sh
+render | kubectl apply -f -
+kubectl -n surveyor rollout restart deployment/surveyor
+kubectl -n surveyor rollout status deployment/surveyor --timeout=10m
+```
 
 ## Releases
 
@@ -87,7 +101,7 @@ Review state is in memory. A redeploy or restart interrupts running reviews:
 their `surveyor` check ends as cancelled, "Interrupted"; re-run it from the
 pull request's Checks tab to review that commit.
 
-`SURVEYOR_AUTHORS` is empty, so every author's PRs are reviewed. A
-comma-separated list of logins limits reviews to those authors. Leave it
+The go-steer App's `authors` is empty, so every author's PRs are reviewed.
+A list of logins limits reviews to those authors. Leave it
 empty in any repo that requires the `surveyor` check: other authors' PRs
 would get no check and could never merge.

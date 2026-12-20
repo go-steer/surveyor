@@ -468,7 +468,7 @@ the existing backlog doesn't block adoption.
 4. **Enforce.** Org ruleset requires the `surveyor` check and one approval;
    surveyor's approval counts. Repos switch to `mode: enforce`. Approvals
    start in go-steer/surveyor and go-steer/core-agent
-   (`SURVEYOR_APPROVE_REPOS`), and widen one repository at a time.
+   (the App's `approve_repos`), and widen one repository at a time.
 5. **Keep the self-attested gate.** `review-gate`, which requires the
    author's "Adversarial review" section, stays alongside surveyor
    (decided 2026-12-16). The author's skeptic pass comes first and uses

@@ -1,6 +1,6 @@
 # surveyor serve on GKE Autopilot in go-steer-drydock (docs/surveyor-app.md).
-# Enforce mode: comment-only reviews; the `surveyor` check fails while a
-# blocking finding's thread is open (docs/surveyor-app.md, "Enforce mode").
+# Each App's mode and approval repositories are in the surveyor-apps
+# ConfigMap below.
 # Replace IMAGE and HOSTNAME before applying (deploy/README.md).
 apiVersion: v1
 kind: Namespace
@@ -14,6 +14,36 @@ metadata:
   namespace: surveyor
   annotations:
     iam.gke.io/gcp-service-account: surveyor-runtime@go-steer-drydock.iam.gserviceaccount.com
+---
+# The GitHub Apps surveyor serves, one private App per organisation
+# (docs/surveyor-app.md, "More than one organisation"). The file is read
+# at start: after changing it, apply and then restart the deployment, when
+# no review is running (deploy/README.md).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: surveyor-apps
+  namespace: surveyor
+data:
+  apps.yaml: |
+    apps:
+      - name: go-steer
+        owner: go-steer
+        app_id: 5971919
+        slug: go-steer-surveyor
+        key_secret: projects/go-steer-drydock/secrets/surveyor-app-key
+        webhook_secret: projects/go-steer-drydock/secrets/surveyor-webhook-secret
+        # Enforce mode: the `surveyor` check fails while a blocking
+        # finding's thread is open (docs/surveyor-app.md, "Enforce mode").
+        mode: enforce
+        # Where surveyor approves pull requests whose check passed
+        # (docs/surveyor-app.md, "Approvals"). Each needs its ruleset to
+        # require an approval for it to count.
+        approve_repos: [go-steer/surveyor, go-steer/core-agent]
+        # Empty reviews everyone; a list limits reviews to those authors.
+        authors: []
+        # The App's webhook URL predates /webhook/go-steer.
+        legacy_path: true
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -44,9 +74,8 @@ spec:
           ports:
             - containerPort: 8080
           env:
-            - {name: SURVEYOR_APP_ID, value: "5971919"}
-            - {name: SURVEYOR_APP_KEY_SECRET, value: projects/go-steer-drydock/secrets/surveyor-app-key}
-            - {name: SURVEYOR_WEBHOOK_SECRET, value: projects/go-steer-drydock/secrets/surveyor-webhook-secret}
+            # Each App's settings: the surveyor-apps ConfigMap above.
+            - {name: SURVEYOR_APPS, value: /etc/surveyor/apps.yaml}
             - {name: SURVEYOR_RESULTS_BUCKET, value: go-steer-drydock-surveyor-results}
             - {name: SURVEYOR_PROJECT, value: go-steer-drydock}
             - {name: SURVEYOR_REGION, value: global}
@@ -54,22 +83,14 @@ spec:
             - {name: SURVEYOR_LANES, value: ""}
             - {name: SURVEYOR_VERIFY_MODEL, value: claude-sonnet-5-5}
             # Re-reviews (docs/surveyor-app.md, "Re-reviews").
-            - {name: SURVEYOR_APP_SLUG, value: go-steer-surveyor}
             - {name: SURVEYOR_SETTLE, value: 4m}
             - {name: SURVEYOR_QUIET_AFTER, value: 30m}
             - {name: SURVEYOR_FINAL_MIN_LINES, value: "50"}
-            - {name: SURVEYOR_MODE, value: enforce}
-            # Where surveyor approves pull requests whose check passed
-            # (docs/surveyor-app.md, "Approvals"). Each needs its ruleset
-            # to require an approval for it to count.
-            - {name: SURVEYOR_APPROVE_REPOS, value: "go-steer/surveyor,go-steer/core-agent"}
             - {name: SURVEYOR_WORKERS, value: "2"}
             - {name: SURVEYOR_MODCACHE, value: /cache/gomod}
             # Decision-model scores of each review's findings, recorded in
             # shadow (docs/surveyor-app.md, "Decision-model scores"); empty: none.
             - {name: SURVEYOR_DECIDE_MODEL, value: gemini-decision-2}
-            # Empty reviews everyone; a comma-separated list limits reviews to those authors.
-            - {name: SURVEYOR_AUTHORS, value: ""}
             - {name: TMPDIR, value: /tmp}
           resources:
             requests: {cpu: "2", memory: 4Gi, ephemeral-storage: 10Gi}
@@ -85,7 +106,11 @@ spec:
           volumeMounts:
             - {name: cache, mountPath: /cache}
             - {name: tmp, mountPath: /tmp}
+            - {name: apps, mountPath: /etc/surveyor, readOnly: true}
       volumes:
+        - name: apps
+          configMap:
+            name: surveyor-apps
         - name: cache
           emptyDir: {}
         - name: tmp
