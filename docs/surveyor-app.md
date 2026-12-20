@@ -195,7 +195,8 @@ On the App's settings page:
 
 ## Enforce mode
 
-`SURVEYOR_MODE=enforce` (set in `deploy/surveyor.yaml`) makes the
+`mode: enforce` (the go-steer App's entry in the `surveyor-apps`
+ConfigMap, `deploy/surveyor.yaml`) makes the
 `surveyor` check gate on surveyor's blocking findings. Everything below
 under "Shadow-mode behaviour" still applies, except for the check's
 conclusion and the review's opening note. Results are recorded as in
@@ -234,7 +235,7 @@ shadow mode, with `"mode": "enforce"`.
   never cleared this way.
 - **A review that has started posting finishes,** even if a newer push
   cancels the job: a cancelled check always means no review was posted.
-- **Approvals, in the repositories listed in `SURVEYOR_APPROVE_REPOS`.**
+- **Approvals, in the repositories listed in the App's `approve_repos`.**
   Approval follows the check:
   - **When it's given:** the head's check passes (a complete review, and
     no open blocking thread), so surveyor posts an `APPROVE` review for
@@ -291,9 +292,9 @@ shadow mode, with `"mode": "enforce"`.
 - Every non-draft PR in an installed repo is reviewed when it opens and
   after each burst of pushes; see "Re-reviews" below. A newer push cancels
   a review still waiting or running for an older one.
-- **Every author's PRs:** `SURVEYOR_AUTHORS` in `deploy/surveyor.yaml` is
+- **Every author's PRs:** the App's `authors` in `deploy/surveyor.yaml` is
   empty since 2026-11-29 (it started with only the maintainer's). A
-  comma-separated list limits reviews to those authors, but don't set one
+  list of logins limits reviews to those authors, but don't set one
   in a repo that requires the `surveyor` check: a PR by anyone else gets
   no check and can never merge (and the reconciler queues it again on
   every pass).
@@ -769,8 +770,10 @@ kubectl -n surveyor rollout restart deploy/surveyor
 One deployment can serve several organisations, each with its own
 **private** App ("Only on this account"), so GitHub itself keeps every
 App inside its organisation (#46). `serve --apps <file>`
-(`SURVEYOR_APPS`) lists the Apps; without it, the single-App flags above
-describe one App on `POST /webhook`, as before.
+(`SURVEYOR_APPS`) lists the Apps; without it, the single-App flags
+(`--app-id`, `--mode`, ...) describe one App on `POST /webhook`. The
+deployment uses an Apps file, the `surveyor-apps` ConfigMap in
+`deploy/surveyor.yaml`, mounted at `/etc/surveyor/apps.yaml`.
 
 ```yaml
 apps:
@@ -819,7 +822,8 @@ otherwise be ignored.
    `surveyor-<name>-app-key` and `surveyor-<name>-webhook-secret` (step 3),
    and give the runtime service account `roles/secretmanager.secretAccessor`
    on both.
-3. Add its entry to the Apps file, leaving `mode` unset (shadow), and
+3. Add its entry to the `surveyor-apps` ConfigMap in
+   `deploy/surveyor.yaml`, leaving `mode` unset (shadow). Apply it and
    restart the service when no review is running: the file is read at
    start (reloading it live is #47).
 4. Install the App on the chosen repositories, plus the organisation's
