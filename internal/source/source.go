@@ -70,7 +70,9 @@ func (c *Client) FetchPRAt(ctx context.Context, repo string, number int, head st
 	if !shaRE.MatchString(head) {
 		return review.PullRequest{}, fmt.Errorf("source: %q is not a commit SHA", head)
 	}
-	p, err := c.FetchPR(ctx, repo, number)
+	// Only the metadata: the pull request's own diff is of the current
+	// head, and GitHub refuses it outright past 300 files.
+	p, err := c.fetchMeta(ctx, repo, number)
 	if err != nil {
 		return p, err
 	}
@@ -94,6 +96,26 @@ func (c *Client) FetchPRAt(ctx context.Context, repo string, number int, head st
 }
 
 func (c *Client) FetchPR(ctx context.Context, repo string, number int) (review.PullRequest, error) {
+	p, err := c.fetchMeta(ctx, repo, number)
+	if err != nil {
+		return p, err
+	}
+	diff, err := c.get(ctx, fmt.Sprintf("/repos/%s/pulls/%d", repo, number), "application/vnd.github.diff")
+	var he *HTTPError
+	if errors.As(err, &he) && he.Status == http.StatusNotAcceptable {
+		// Past 300 files GitHub refuses a pull request's diff ("too_large")
+		// but still serves the same base...head diff from compare.
+		diff, err = c.get(ctx, fmt.Sprintf("/repos/%s/compare/%s...%s", repo, p.BaseSHA, p.HeadSHA), "application/vnd.github.diff")
+	}
+	if err != nil {
+		return review.PullRequest{}, err
+	}
+	p.Diff = string(diff)
+	return p, nil
+}
+
+// fetchMeta returns the pull request without its diff.
+func (c *Client) fetchMeta(ctx context.Context, repo string, number int) (review.PullRequest, error) {
 	if !repoName.MatchString(repo) {
 		return review.PullRequest{}, fmt.Errorf("source: %q is not owner/name", repo)
 	}
@@ -118,17 +140,13 @@ func (c *Client) FetchPR(ctx context.Context, repo string, number int) (review.P
 	if err := json.Unmarshal(raw, &meta); err != nil {
 		return review.PullRequest{}, fmt.Errorf("source: decode %s: %w", path, err)
 	}
-	diff, err := c.get(ctx, path, "application/vnd.github.diff")
-	if err != nil {
-		return review.PullRequest{}, err
-	}
 	var labels []string
 	for _, l := range meta.Labels {
 		labels = append(labels, l.Name)
 	}
 	return review.PullRequest{
 		Repo: repo, Number: number, Title: meta.Title, Body: meta.Body, Labels: labels,
-		BaseSHA: meta.Base.SHA, HeadSHA: meta.Head.SHA, Diff: string(diff),
+		BaseSHA: meta.Base.SHA, HeadSHA: meta.Head.SHA,
 	}, nil
 }
 

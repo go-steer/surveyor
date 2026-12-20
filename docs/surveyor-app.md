@@ -667,6 +667,17 @@ for one part. The check summary says how many parts ran. A single file's
 diff over the cap still leaves its finder only the file list, and the
 review is incomplete.
 
+Before splitting, a diff over the cap has each deleted file's removed
+lines replaced by one line giving their count; the file's header stays,
+so the deletion is still reviewed against the code that remains. A
+clean-up PR is mostly deletions: core-agent #1733 deletes 376 of its 416
+files, 4.2 MB of its 4.25 MB diff, and collapsed it is 219 KB in 2 parts.
+
+GitHub serves no diff of a pull request with more than 300 files (HTTP
+406, `too_large`), but still serves the same base...head diff from the
+compare API. The service takes its diff from compare already; `surveyor
+review` falls back to it.
+
 ## Fault tolerance
 
 The `surveyor` check is required, so a lost review blocks a merge. The

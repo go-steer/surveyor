@@ -136,7 +136,9 @@ func TestFetchPRAt(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/repos/o/r/pulls/7" && strings.Contains(r.Header.Get("Accept"), "diff"):
-			_, _ = w.Write([]byte("diff at the current head"))
+			// Not needed, and refused past 300 files: it must not be asked for.
+			t.Error("FetchPRAt fetched the pull request's own diff")
+			http.Error(w, `{"message":"Sorry, the diff exceeded the maximum number of files (300)."}`, http.StatusNotAcceptable)
 		case r.URL.Path == "/repos/o/r/pulls/7":
 			_, _ = w.Write([]byte(`{"title":"t","body":"b","base":{"sha":"bbbbbbb"},"head":{"sha":"ccccccc"}}`))
 		case r.URL.Path == "/repos/o/r/commits/aaaaaaa" && r.Header.Get("Accept") == "application/vnd.github.sha":
@@ -229,5 +231,28 @@ func TestReadable(t *testing.T) {
 	}
 	if _, err := c.Readable(ctx, "o/broken"); err == nil {
 		t.Error("a 502 should be an error")
+	}
+}
+
+// TestFetchPRTooLarge: past 300 files GitHub refuses a pull request's diff
+// (406); FetchPR takes the same base...head diff from compare instead.
+func TestFetchPRTooLarge(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/repos/o/r/pulls/7" && r.Header.Get("Accept") == "application/vnd.github.diff":
+			http.Error(w, `{"message":"Sorry, the diff exceeded the maximum number of files (300).","errors":[{"code":"too_large"}]}`, http.StatusNotAcceptable)
+		case r.URL.Path == "/repos/o/r/pulls/7":
+			_, _ = w.Write([]byte(`{"title":"t","base":{"sha":"b1"},"head":{"sha":"h1"}}`))
+		case r.URL.Path == "/repos/o/r/compare/b1...h1" && r.Header.Get("Accept") == "application/vnd.github.diff":
+			_, _ = w.Write([]byte("diff --git a/x b/x\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	c := &Client{BaseURL: srv.URL}
+	p, err := c.FetchPR(context.Background(), "o/r", 7)
+	if err != nil || p.Diff != "diff --git a/x b/x\n" || p.HeadSHA != "h1" {
+		t.Errorf("FetchPR = %+v, %v; want the compare diff", p, err)
 	}
 }
