@@ -44,6 +44,14 @@ data:
         authors: []
         # The App's webhook URL predates /webhook/go-steer.
         legacy_path: true
+      # gke-demos, on trial: shadow mode posts findings but never fails
+      # the check or approves.
+      - name: gke-demos
+        owner: gke-demos
+        app_id: 6344123
+        slug: gke-demos-surveyor
+        key_secret: projects/go-steer-drydock/secrets/surveyor-gke-demos-app-key
+        webhook_secret: projects/go-steer-drydock/secrets/surveyor-gke-demos-webhook-secret
 ---
 apiVersion: apps/v1
 kind: Deployment
